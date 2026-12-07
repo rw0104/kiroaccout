@@ -24,7 +24,8 @@ const FIELD_NAMES = {
   notificationsSuccess: 'kiroAgent.notifications.agent.success',
   notificationsBilling: 'kiroAgent.notifications.billing',
   memory: 'kiroAgent.memory',
-  workflowsEnabled: 'kiroAgent.workflows.enabled'
+  workflowsEnabled: 'kiroAgent.workflows.enabled',
+  codeReviewEnabled: 'kiroAgent.codeReview.enabled'
 } as const
 
 type SettingField = keyof typeof FIELD_NAMES
@@ -75,6 +76,11 @@ export function kiroMemoryLocation(version: string | undefined): KiroMemoryLocat
   return isNewerVersion('1.4.236', version) ? 'settings-file' : 'ide'
 }
 
+/** Reviewer first appeared in IDE 1.6.8; unknown installations are read-only. */
+export function kiroReviewerSupported(version: string | undefined): boolean {
+  return isNewerVersion(version, '0.0.0') && !isNewerVersion('1.6.8', version)
+}
+
 type VersionTarget = Pick<KiroSettingsTargetInfo, 'type' | 'instanceId'>
 
 /** Concurrent settings and permissions reads can share one installation scan.
@@ -92,7 +98,7 @@ export function shareKiroVersionInspection(inspect: (target: VersionTarget) => P
   }
 }
 
-export function readKiroSettingsDocument(content: string, memoryLocation: KiroMemoryLocation = 'settings-file'): Record<string, unknown> {
+export function readKiroSettingsDocument(content: string, memoryLocation: KiroMemoryLocation = 'settings-file', reviewerSupported = false): Record<string, unknown> {
   const parsed = parseKiroSettingsObject(content)
   const result: Record<string, unknown> = {}
   for (const [field, key] of Object.entries(FIELD_NAMES)) result[field] = parsed[key]
@@ -107,11 +113,17 @@ export function readKiroSettingsDocument(content: string, memoryLocation: KiroMe
   }
   result.workflowsEnabled ??= false
   validateSetting('workflowsEnabled', result.workflowsEnabled)
+  if (reviewerSupported) {
+    result.codeReviewEnabled ??= false
+    validateSetting('codeReviewEnabled', result.codeReviewEnabled)
+  } else {
+    delete result.codeReviewEnabled
+  }
   return result
 }
 
 /** Edit only supplied known settings; retain unknown keys, comments and formatting. */
-export function updateKiroSettingsDocument(content: string, updates: unknown, memoryLocation: KiroMemoryLocation = 'settings-file'): string {
+export function updateKiroSettingsDocument(content: string, updates: unknown, memoryLocation: KiroMemoryLocation = 'settings-file', reviewerSupported = false): string {
   const parsed = parseKiroSettingsObject(content)
   if (!object(updates)) throw new KiroSettingsError('Kiro 设置更新必须是对象；原文件未更改。')
   const changes: Array<[SettingField, unknown]> = []
@@ -120,6 +132,9 @@ export function updateKiroSettingsDocument(content: string, updates: unknown, me
     if (value === undefined) continue
     if (field === 'memory' && memoryLocation !== 'settings-file') {
       throw new KiroSettingsError('请在所选 Kiro IDE 中更改记忆设置。新版使用 Memories 侧栏顶部的齿轮。')
+    }
+    if (field === 'codeReviewEnabled' && !reviewerSupported) {
+      throw new KiroSettingsError('所选 Kiro IDE 尚未确认支持 Reviewer，请升级到 1.6.8 或更新版本后重试。')
     }
     validateSetting(field as SettingField, value)
     if (field === 'ignoreFiles' && Array.isArray(value) && value.some((name: string) =>

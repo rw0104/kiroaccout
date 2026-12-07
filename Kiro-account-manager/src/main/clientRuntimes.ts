@@ -13,6 +13,7 @@ import { assertCrewAccessContract, assertVerifiedCliAccessVersion, ClientCompati
 const exec = promisify(execFile)
 export interface ClientRuntimeConfig { executablePath: string; dataHome?: string }
 export interface ClientRuntimeProbe { valid: boolean; publisher: string; version: string }
+export interface CliInstallations { user?: string; system?: string; path?: string }
 export interface CrewInstallationInfo {
   executablePath: string
   pythonExecutable: string
@@ -31,6 +32,9 @@ export interface ClientRuntimeDependencies {
   probeExecutable?: (path: string, target: ExternalClientTarget) => Promise<ClientRuntimeProbe>
   /** Test-only contract seam. Production reads only installed program resources. */
   verifyCompatibility?: (target: ExternalClientTarget, executablePath: string, version: string) => Promise<void>
+  /** Test seam for read-only Windows registry/PATH discovery; returned programs still require verification. */
+  readCliInstallations?: () => Promise<CliInstallations>
+  readLocalDataHome?: () => Promise<string>
 }
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const regular = (value: string): boolean => { try { const s = lstatSync(value); return s.isFile() && !s.isSymbolicLink() } catch { return false } }
@@ -157,16 +161,23 @@ export class ClientRuntimeRegistry {
 
   private async discover(target: ExternalClientTarget): Promise<string | undefined> {
     if (this.platform !== 'win32') return undefined
-    const script = target === 'cli'
-      ? "$r=Get-ItemProperty -LiteralPath 'HKCU:\\SOFTWARE\\Kiro\\CLI' -ErrorAction SilentlyContinue; if ($r.InstallPath) { Join-Path $r.InstallPath 'kiro-cli.exe' } else { $c=Get-Command kiro-cli.exe -CommandType Application -ErrorAction SilentlyContinue; if ($c) { $c.Source | Select-Object -First 1 } }"
-      : "$r=Get-ItemProperty -LiteralPath 'HKCU:\\Software\\67c9cbdc-0708-5589-adc4-9c43c4e62ddb' -ErrorAction SilentlyContinue; if($r.InstallLocation) { Join-Path $r.InstallLocation 'KiroCrew.exe' } else { $keys = @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^Kiro ?Crew(?:\\s+\\d.*)?$' } | ForEach-Object { if ($_.InstallLocation) { Join-Path $_.InstallLocation 'KiroCrew.exe' } elseif ($_.DisplayIcon) { $_.DisplayIcon -replace ',\\d+$','' -replace '^\"|\"$','' } } | Select-Object -First 1 }"
-    const found = await this.powershell(script).catch(() => '')
-    if (found && isAbsolute(found) && regular(found)) return found
     const local = this.env.LOCALAPPDATA || join(this.home, 'AppData/Local')
     const programFiles = this.env.ProgramFiles || 'C:\\Program Files'
-    const candidates = target === 'cli'
-      ? [join(local, 'Programs/kiro-cli/kiro-cli.exe'), join(programFiles, 'Kiro CLI/kiro-cli.exe')]
-      : [join(local, 'Programs/KiroCrew/KiroCrew.exe'), join(local, 'Programs/kirocrew/KiroCrew.exe'), join(programFiles, 'KiroCrew/KiroCrew.exe')]
+    if (target === 'cli') {
+      // Official 3.8.2 system MSI records InstallPath under HKLM and installs to Kiro-Cli.
+      const installed: CliInstallations = await (this.deps.readCliInstallations
+        ? this.deps.readCliInstallations()
+        : this.powershell("$u=Get-ItemProperty -LiteralPath 'HKCU:\\SOFTWARE\\Kiro\\CLI' -ErrorAction SilentlyContinue; $m=Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Kiro\\CLI' -ErrorAction SilentlyContinue; $c=Get-Command kiro-cli.exe -CommandType Application -ErrorAction SilentlyContinue; @{user=$u.InstallPath;system=$m.InstallPath;path=($c.Source | Select-Object -First 1)} | ConvertTo-Json -Compress").then(value => JSON.parse(value) as CliInstallations))
+        .catch(() => ({}))
+      const roots = [installed?.user, installed?.system].filter((value): value is string => typeof value === 'string' && isAbsolute(value))
+      return [...roots.map(value => join(value, 'kiro-cli.exe')), installed?.path,
+        join(local, 'Programs/kiro-cli/kiro-cli.exe'), join(programFiles, 'Kiro-Cli/kiro-cli.exe'), join(programFiles, 'Kiro CLI/kiro-cli.exe')]
+        .find((value): value is string => typeof value === 'string' && isAbsolute(value) && regular(value))
+    }
+    const script = "$r=Get-ItemProperty -LiteralPath 'HKCU:\\Software\\67c9cbdc-0708-5589-adc4-9c43c4e62ddb' -ErrorAction SilentlyContinue; if($r.InstallLocation) { Join-Path $r.InstallLocation 'KiroCrew.exe' } else { $keys = @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match '^Kiro ?Crew(?:\\s+\\d.*)?$' } | ForEach-Object { if ($_.InstallLocation) { Join-Path $_.InstallLocation 'KiroCrew.exe' } elseif ($_.DisplayIcon) { $_.DisplayIcon -replace ',\\d+$','' -replace '^\"|\"$','' } } | Select-Object -First 1 }"
+    const found = await this.powershell(script).catch(() => '')
+    if (found && isAbsolute(found) && regular(found)) return found
+    const candidates = [join(local, 'Programs/KiroCrew/KiroCrew.exe'), join(local, 'Programs/kirocrew/KiroCrew.exe'), join(programFiles, 'KiroCrew/KiroCrew.exe')]
     return candidates.find(regular)
   }
 
@@ -250,7 +261,8 @@ export class ClientRuntimeRegistry {
       if (target === 'crew') dataHome = this.env.KIROCREW_HOME && isAbsolute(this.env.KIROCREW_HOME) ? this.env.KIROCREW_HOME : join(this.home, '.kiro/crew')
       else {
         // Native CLI uses Windows KnownFolder, which can differ from LOCALAPPDATA.
-        this.localDataHome ??= this.powershell("[Environment]::GetFolderPath('LocalApplicationData')").catch(error => {
+        this.localDataHome ??= (this.deps.readLocalDataHome ? this.deps.readLocalDataHome()
+          : this.powershell("[Environment]::GetFolderPath('LocalApplicationData')")).catch(error => {
           this.localDataHome = undefined
           throw error
         })

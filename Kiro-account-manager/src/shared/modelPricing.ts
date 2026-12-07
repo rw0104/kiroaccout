@@ -41,6 +41,20 @@ export type ModelPricingInfo =
 const VERIFIED_ON = '2026-10-24'
 const GPT_SOURCE = 'https://kiro.dev/changelog/models/gpt-5-6-1m-context-window/'
 const RULES: Readonly<Record<string, DocumentedRule>> = {
+  'gpt-6.2-astra': {
+    thresholdTokens: 272000,
+    shortMultiplier: 7.2,
+    longMultiplier: 14.4,
+    sourceUrl: 'https://kiro.dev/changelog/models/gpt-6-2-astra-for-enterprise/',
+    verifiedOn: '2026-12-06'
+  },
+  'gpt-6-luna': {
+    thresholdTokens: 272000,
+    shortMultiplier: 0.2,
+    longMultiplier: 0.4,
+    sourceUrl: 'https://kiro.dev/changelog/models/gpt-6-luna-for-enterprise/',
+    verifiedOn: '2026-12-06'
+  },
   'claude-haiku-5.5': {
     thresholdTokens: 100000,
     shortMultiplier: 0.06,
@@ -81,8 +95,8 @@ function canonicalIdentity(value?: string): string | undefined {
   const identity = normalizeIdentity(value)
   const claude = /^claude-(haiku|sonnet|opus|fable)-(\d+)[.-](\d+)$/.exec(identity)
   if (claude) return `claude-${claude[1]}-${claude[2]}.${claude[3]}`
-  const gpt = /^gpt-(\d+)[.-](\d+)-(sol|terra|luna)$/.exec(identity)
-  if (gpt) return `gpt-${gpt[1]}.${gpt[2]}-${gpt[3]}`
+  const gpt = /^gpt-(\d+)(?:[.-](\d+))?-(astra|sol|terra|luna)$/.exec(identity)
+  if (gpt) return `gpt-${gpt[1]}${gpt[2] ? `.${gpt[2]}` : ''}-${gpt[3]}`
   return undefined
 }
 

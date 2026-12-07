@@ -6,7 +6,7 @@ import { CREW_ACCESS_CONTRACTS } from './crewAccessContracts'
 /** These closed-source CLI contracts were exercised with synthetic credentials.
  * New model IDs do not need entries here; this table is only for local storage ABI.
  */
-export const VERIFIED_CLI_ACCESS_VERSIONS: readonly string[] = Object.freeze(['3.1.0', '3.2.1'])
+export const VERIFIED_CLI_ACCESS_VERSIONS: readonly string[] = Object.freeze(['3.1.0', '3.2.1', '3.8.2'])
 
 export class ClientCompatibilityError extends Error {
   readonly code: 'unsupported-client-version' | 'unsupported-client-contract'

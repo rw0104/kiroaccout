@@ -936,6 +936,9 @@ export function buildKiroPayload(
   if (additionalModelRequestFields && Object.keys(additionalModelRequestFields).length > 0) {
     payload.additionalModelRequestFields = additionalModelRequestFields
   }
+  if (messageOptions?.context?.clientAttribution !== undefined) {
+    payload.runtimeContext = { clientAttribution: messageOptions.context.clientAttribution }
+  }
 
   // ====== 第一阶段：按 token 估算成对裁剪旧 history ======
   // 避免 Kiro 后端 CONTENT_LENGTH_EXCEEDS_THRESHOLD（token 维度的拒绝）
@@ -1112,6 +1115,7 @@ export async function callKiroApiStream(
     account, payload, onChunk, onComplete, onError, signal,
     agentMode: configuredAgentMode,
     modeIdentifier: context?.modeIdentifier,
+    clientAttribution: context?.clientAttribution ?? payload.runtimeContext?.clientAttribution,
     estimateTokens: countTokens,
     fetcher: (url, options) => fetchWithProxy(url, options, account),
     onEventCounts: logStreamEvents ? counts => proxyLogger.debug('Kiro', 'Runtime stream event counts', counts) : undefined

@@ -1,4 +1,4 @@
-// Kiro IDE 1.4.26 / Agent 1.1.571 uses AWS JSON 1.0, regardless of
+// Reverified against Kiro IDE 1.6.42 / Agent 1.1.1344: AWS JSON 1.0, regardless of
 // the REST traits retained in its Smithy schemas. No refresh or region retry.
 import { resolveIdentity } from '../shared/authIdentity'
 import { defaultKiroProfile } from '../shared/kiroProfiles'

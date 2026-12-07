@@ -62,7 +62,7 @@ test('portal opens the official PKCE loopback flow and Social exchanges exactly 
     assert.equal(result.profileArn, tokenData.profileArn)
     assert.equal(h.calls.length, 1)
     assert.equal(h.calls[0].url, 'https://auth.example.invalid/oauth/token')
-    assert.deepEqual(h.calls[0].init.headers, { 'Content-Type': 'application/json', 'User-Agent': 'KiroIDE-1.5.11-synthetic-machine' })
+    assert.deepEqual(h.calls[0].init.headers, { 'Content-Type': 'application/json', 'User-Agent': 'KiroIDE-1.6.42-synthetic-machine' })
     const payload = JSON.parse(h.calls[0].init.body)
     assert.equal(payload.code, 'SYNTHETIC_CODE')
     assert.equal(payload.redirect_uri, `${login.searchParams.get('redirect_uri')}${path}?login_option=${option}`)

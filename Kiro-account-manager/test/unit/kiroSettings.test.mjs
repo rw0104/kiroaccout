@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { requireTrustedMainWindow } from '../../src/main/trustedIpc.ts'
 import {
   readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject,
-  resolveKiroSettingsTarget, kiroSettingsFailure, kiroMemoryLocation
+  resolveKiroSettingsTarget, kiroSettingsFailure, kiroMemoryLocation, kiroReviewerSupported
 } from '../../src/main/kiroSettings.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
@@ -40,7 +40,7 @@ function harness(fixture, initial, resolveInstance = async () => { throw new Err
     writeFileSync: (path, content) => { writes.push(path); files.set(path, content) }
   }
   const context = vm.createContext({
-    inspectKiroSettingsVersion: async () => fixture.version, kiroMemoryLocation,
+    inspectKiroSettingsVersion: async () => fixture.version, kiroMemoryLocation, kiroReviewerSupported,
     requireTrustedMainWindow, mainWindow, join, __dirname: dirname, is: { dev: false }, createSteeringFiles: () => ({ list: () => [] }),
     process: { platform: fixture.platform, env: fixture.env },
     readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject,
@@ -95,6 +95,32 @@ test('actual IPC defaults do not write Memory or Workflows until explicitly chan
   assert.equal(parsed['kiroAgent.memory'], 'useWithoutLearning')
   assert.equal(parsed['kiroAgent.workflows.enabled'], true)
   assert.equal(parsed['synthetic.untouched'], 42)
+})
+
+test('Reviewer settings follow the selected IDE version and only change on explicit save', async () => {
+  for (const version of ['1.6.8', '1.6.42']) {
+    const ctx = harness({ ...windows, version }, [[windows.settingsPath, '{ // preserve\n "unrelated": 42 }']])
+    const loaded = await ctx.readSettings()
+    assert.equal(loaded.reviewerSupported, true)
+    assert.equal(loaded.settings.codeReviewEnabled, false)
+    assert.equal(ctx.writes.length, 0)
+    assert.equal((await ctx.saveSettings(undefined, { codeReviewEnabled: true })).success, true)
+    const written = ctx.files.get(windows.settingsPath)
+    assert.equal(parseKiroSettingsObject(written)['kiroAgent.codeReview.enabled'], true)
+    assert.equal(parseKiroSettingsObject(written).unrelated, 42)
+    assert.match(written, /\/\/ preserve/)
+    assert.equal((await ctx.saveSettings(undefined, { codeReviewEnabled: 'true' })).success, false)
+  }
+  for (const version of [undefined, 'invalid', '1.5.49', '1.6.2']) {
+    const original = '{ "kiroAgent.codeReview.enabled": true, "unrelated": 42 }'
+    const ctx = harness({ ...windows, version }, [[windows.settingsPath, original]])
+    const loaded = await ctx.readSettings()
+    assert.equal(loaded.reviewerSupported, false)
+    assert.equal(loaded.settings.codeReviewEnabled, undefined)
+    assert.equal((await ctx.saveSettings(undefined, { codeReviewEnabled: false })).success, false)
+    assert.equal(ctx.files.get(windows.settingsPath), original)
+    assert.equal(ctx.writes.length, 0)
+  }
 })
 
 test('actual IPC rejects malformed files and invalid patches without writing or disclosing their content', async () => {

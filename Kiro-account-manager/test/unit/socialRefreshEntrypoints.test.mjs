@@ -15,6 +15,7 @@ import { resolveAccountProxyUrl } from '../../src/main/accountProxyBinding.ts'
 const ts = createRequire(import.meta.url)('typescript')
 const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8')
 const tree = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true)
+const userInfoDeclaration = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getUserInfo').getText(tree)
 let batchCheck
 const callbacks = new Map()
 function visit(node) {
@@ -44,7 +45,7 @@ function fixture(entrypoint, { provider = 'Google', responseProfile = newProfile
   historicalSwitch = false, queryFailure = false, existingProfile = oldProfile, needsTokenRefresh = true, probeError, userInfoError, refreshFailure,
   accountData, runtimeAccount, requestOptions } = {}) {
   const social = ['Google', 'Github'].includes(provider)
-  const queries = [], writes = [], events = [], refreshes = [], logs = []
+  const queries = [], writes = [], events = [], refreshes = [], logs = [], userInfoRequests = []
   let storeReads = 0
   const account = { id: 'SYNTHETIC_ACCOUNT', idp: provider, profileArn: existingProfile,
     credentials: { provider, authMethod: social ? 'social' : 'IdC', accessToken: oldAccess,
@@ -74,8 +75,7 @@ function fixture(entrypoint, { provider = 'Google', responseProfile = newProfile
       return true
     },
     fetchEnterpriseProfileArn: async () => undefined,
-    getUserInfo: async () => { if (userInfoError) throw userInfoError; return { status: 'Active', idp: provider } },
-    kiroApiRequest: async () => { if (userInfoError) throw userInfoError; return { status: 'Active', idp: provider } },
+    kiroApiRequest: async (...args) => { userInfoRequests.push(args); if (userInfoError) throw userInfoError; return { status: 'Active', idp: provider } },
     getUsageAndLimits: async (...args) => {
       queries.push(args)
       if (probeError) throw probeError
@@ -84,10 +84,11 @@ function fixture(entrypoint, { provider = 'Google', responseProfile = newProfile
       return usage
     }
   })
-  vm.runInContext(ts.transpileModule(`globalThis.run = ${entrypoint === 'batch-check' ? batchCheck : callbacks.get(entrypoint)}`, {
+  vm.runInContext(ts.transpileModule(`${userInfoDeclaration}; globalThis.run = ${entrypoint === 'batch-check' ? batchCheck : callbacks.get(entrypoint)}`, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
   }).outputText, context)
-  return { account, queries, writes, events, refreshes, logs,
+  return { account, queries, writes, events, refreshes, logs, userInfoRequests,
+    queryUserInfo: (...args) => context.getUserInfo(...args),
     get storeReads() { return storeReads },
     run: (items = [account], concurrency = items.length) => entrypoint === 'batch-check' ? context.run(undefined, items, concurrency) : entrypoint === 'background' ? context.run(items, concurrency, true)
       : context.run(undefined, entrypoint === 'verify-account-credentials'
@@ -299,6 +300,56 @@ test('batch queries retain profiles when older records populate only one saved p
   }
 })
 
+test('actual GetUserInfo helper sends an explicit profile and omits missing login profiles', async () => {
+  const h = fixture('batch-check')
+  await h.queryUserInfo(oldAccess, 'Google', 'SYNTHETIC_MACHINE', undefined, oldProfile)
+  await h.queryUserInfo(oldAccess, 'BuilderId')
+  await h.queryUserInfo(oldAccess, 'Google', undefined, undefined, '')
+  assert.deepEqual(JSON.parse(JSON.stringify(h.userInfoRequests[0].slice(0, 5))), [
+    'GetUserInfo', { origin: 'KIRO_IDE', profileArn: oldProfile }, oldAccess, 'Google', 'SYNTHETIC_MACHINE'
+  ])
+  for (const request of h.userInfoRequests.slice(1)) assert.deepEqual(JSON.parse(JSON.stringify(request[1])), { origin: 'KIRO_IDE' })
+  assert.equal(h.refreshes.length, 0)
+})
+
+test('actual manual and background GetUserInfo requests retain saved profiles for every identity', async () => {
+  for (const provider of ['Google', 'Github', 'BuilderId', 'Enterprise']) {
+    for (const entrypoint of ['check-account-status', 'background', 'batch-check']) {
+      for (const [topLevel, credential, expected] of [
+        [oldProfile, newProfile, oldProfile], [undefined, oldProfile, oldProfile],
+        [oldProfile, undefined, oldProfile], [undefined, undefined, undefined]
+      ]) {
+        const h = fixture(entrypoint, { provider, responseProfile: null })
+        h.account.profileArn = topLevel
+        h.account.credentials.profileArn = credential
+        await h.run()
+        assert.ok(h.userInfoRequests.length > 0, `${provider}/${entrypoint}`)
+        for (const request of h.userInfoRequests) {
+          assert.equal(request[0], 'GetUserInfo')
+          assert.equal(request[1].profileArn, expected, `${provider}/${entrypoint}`)
+          assert.equal(Object.hasOwn(request[1], 'profileArn'), expected !== undefined)
+          assert.equal(request[3], provider)
+        }
+      }
+    }
+  }
+})
+
+test('GetUserInfo pairs rotated Social profiles with new tokens and keeps IdC organization profiles', async () => {
+  for (const provider of ['Google', 'Github', 'BuilderId', 'Enterprise']) {
+    for (const entrypoint of ['check-account-status', 'background']) {
+      for (const queryFailure of [false, true]) {
+        const h = fixture(entrypoint, { provider, queryFailure })
+        await h.run()
+        const rotatedRequests = h.userInfoRequests.filter(request => request[2] === newAccess)
+        assert.equal(rotatedRequests.length, 1)
+        assert.equal(rotatedRequests[0][1].profileArn, ['Google', 'Github'].includes(provider) ? newProfile : oldProfile)
+        if (entrypoint === 'check-account-status') assert.equal(h.userInfoRequests[0][1].profileArn, oldProfile)
+      }
+    }
+  }
+})
+
 test('actual manual refusal logs only safe diagnostic fields from the current operation', async () => {
   const h = fixture('refresh-account-token', { refreshFailure: {
     success: false, errorCode: 'http', httpStatus: 403, serviceCode: 'access_denied',
@@ -349,6 +400,25 @@ test('batch diagnostic categories are capped and unknown fields never enter logs
   assert.ok(summary.length <= 33)
   assert.equal(summary.reduce((total, item) => total + item.count, 0), 40)
   assert.doesNotMatch(JSON.stringify(entries), /SYNTHETIC|profile|refreshToken|accessToken|email/)
+})
+
+test('batch diagnostics group cooldown failures by cause rather than remaining milliseconds', async () => {
+  let index = 0
+  const h = fixture('background', { refreshFailure: () => ({
+    success: false, errorCode: 'http', httpStatus: 403, responseFormat: 'html',
+    failureKind: 'reauth-required', preserveStatus: true,
+    retryDeferred: index % 2 === 0, retryAfterMs: 5000 - index++
+  }) })
+  const result = await h.run(Array.from({ length: 40 }, (_, i) => ({ ...h.account, id: `SYNTHETIC_${i}` })))
+  assert.equal(result.failedCount, 40)
+  const entries = h.logs.filter(args => args[0] === '[BackgroundRefresh] Failure summary:')
+  assert.equal(entries.length, 1)
+  const summary = JSON.parse(entries[0][1])
+  assert.equal(summary.length, 2, 'retain separate actual and deferred failures without exhausting the category cap')
+  assert.equal(summary.find(item => item.retryDeferred)?.count, 20)
+  assert.equal(summary.find(item => !item.retryDeferred)?.count, 20)
+  assert.ok(summary.every(item => item.httpStatus === 403 && item.responseFormat === 'html'))
+  assert.ok(summary.every(item => !Object.hasOwn(item, 'retryAfterMs')))
 })
 
 test('all actual renewal entrypoints use saved proxy bindings independently of the runtime pool', async () => {

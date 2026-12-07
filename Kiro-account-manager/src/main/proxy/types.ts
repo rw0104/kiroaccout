@@ -250,6 +250,8 @@ export interface ClaudeStreamEvent {
 // ============ Kiro API 格式 ============
 export interface KiroPayload {
   conversationState: KiroConversationState
+  /** Local call metadata; the Runtime serializer never includes this in the service body. */
+  runtimeContext?: { clientAttribution?: string }
   profileArn?: string
   inferenceConfig?: KiroInferenceConfig
   additionalModelRequestFields?: Record<string, unknown>
@@ -260,6 +262,7 @@ export interface KiroConversationState {
   agentTaskType?: string
   chatTriggerType: 'MANUAL'
   conversationId: string
+  rootConversationId?: string
   currentMessage: KiroCurrentMessage
   history?: KiroHistoryMessage[]
 }
@@ -297,7 +300,13 @@ export interface KiroUserInputMessageContext {
   shellState?: unknown
   gitState?: unknown
   envState?: unknown
-  additionalContext?: unknown
+  additionalContext?: KiroAdditionalContext[]
+}
+
+export interface KiroAdditionalContext {
+  name: string
+  description: string
+  innerContext?: string
 }
 
 export interface KiroToolResult {
@@ -353,11 +362,13 @@ export interface KiroReasoningContent {
 }
 
 export interface KiroRequestContext {
+  /** Explicit caller attribution, sent only as an optional Runtime header. */
+  clientAttribution?: string
   editorState?: unknown
   shellState?: unknown
   gitState?: unknown
   envState?: unknown
-  additionalContext?: unknown
+  additionalContext?: KiroAdditionalContext[]
 }
 
 export interface KiroUsage {

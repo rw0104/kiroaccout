@@ -92,6 +92,108 @@ test('request-scoped mode identifiers are bounded, header-safe and never inherit
   }
 })
 
+test('current Runtime preserves additional context and keeps cursor state inside the editor schema', () => {
+  const original = payload()
+  const context = {
+    additionalContext: [{ name: 'SYNTHETIC_NAME', description: 'SYNTHETIC_DESCRIPTION', innerContext: 'SYNTHETIC_CONTENT', ignored: 'not-on-wire' }],
+    editorState: { cursorState: { position: { line: 2, character: 3 } }, useRelevantDocuments: true, ignored: 'not-on-wire' },
+    cursorState: { position: { line: 99, character: 99 } }, shellState: { ignored: true }, gitState: { ignored: true }
+  }
+  original.conversationState.rootConversationId = 'synthetic-root'
+  original.conversationState.currentMessage.userInputMessage.userInputMessageContext = context
+  original.conversationState.history = [{ userInputMessage: { content: 'Synthetic history', origin: 'AI_EDITOR', userInputMessageContext: context } }]
+  const before = JSON.stringify(original)
+  const request = buildRuntimeRequest(account(), original)
+  for (const message of [request.payload.conversationState.currentMessage, ...request.payload.conversationState.history]) {
+    assert.deepEqual(message.userInputMessage.userInputMessageContext, {
+      editorState: { cursorState: { position: { line: 2, character: 3 } }, useRelevantDocuments: true },
+      additionalContext: [{ name: 'SYNTHETIC_NAME', description: 'SYNTHETIC_DESCRIPTION', innerContext: 'SYNTHETIC_CONTENT' }]
+    })
+  }
+  assert.equal(request.payload.conversationState.rootConversationId, 'synthetic-root')
+  assert.equal(JSON.stringify(original), before, 'wire serialization cannot mutate source messages')
+})
+
+test('invalid additional context fails before transport without exposing sensitive strings', async () => {
+  for (const additionalContext of [{ name: 'SYNTHETIC_PRIVATE' }, [null], [{ name: 'SYNTHETIC_PRIVATE' }],
+    [{ name: 7, description: 'SYNTHETIC_PRIVATE' }], [{ name: 'SYNTHETIC_PRIVATE', description: 'Synthetic', innerContext: {} }]]) {
+    const original = payload()
+    original.conversationState.currentMessage.userInputMessage.userInputMessageContext = { additionalContext }
+    const result = await run(null, { payload: original })
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.errors.length, 1)
+    assert.equal(result.errors[0].code, 'invalid_payload')
+    assert.doesNotMatch(result.errors[0].message, /SYNTHETIC_PRIVATE/)
+  }
+})
+
+test('nested editor and environment context follow the current schema without forwarding extra metadata', () => {
+  const original = payload()
+  const document = { relativeFilePath: 'synthetic.ts', programmingLanguage: { languageName: 'typescript', ignored: 'drop' }, text: 'Synthetic text',
+    documentSymbols: [{ name: 'syntheticSymbol', type: 'function', source: 'Synthetic source', ignored: 'drop' }], ignored: 'drop' }
+  original.conversationState.currentMessage.userInputMessage.userInputMessageContext = {
+    editorState: { document, relevantDocuments: [{ ...document, type: 'workspace' }], useRelevantDocuments: false, workspaceFolders: ['synthetic-workspace'],
+      cursorState: { range: { start: { line: 0, character: 0, ignored: 'drop' }, end: { line: 2, character: 3 }, ignored: 'drop' }, ignored: 'drop' } },
+    envState: { operatingSystem: 'synthetic-os', currentWorkingDirectory: '/synthetic', timezoneOffset: -480,
+      environmentVariables: [{ key: 'SYNTHETIC_KEY', value: 'SYNTHETIC_VALUE', ignored: 'drop' }], ignored: 'drop' },
+    additionalContext: [{ name: '', description: '' }]
+  }
+  const request = buildRuntimeRequest(account(), original)
+  const context = request.payload.conversationState.currentMessage.userInputMessage.userInputMessageContext
+  assert.equal(context.editorState.document.relativeFilePath, 'synthetic.ts')
+  assert.deepEqual(context.editorState.document.programmingLanguage, { languageName: 'typescript' })
+  assert.deepEqual(context.editorState.document.documentSymbols, [{ name: 'syntheticSymbol', type: 'function', source: 'Synthetic source' }])
+  assert.equal(context.editorState.relevantDocuments[0].type, 'workspace')
+  assert.deepEqual(context.editorState.cursorState, { range: { start: { line: 0, character: 0 }, end: { line: 2, character: 3 } } })
+  assert.deepEqual(context.editorState.workspaceFolders, ['synthetic-workspace'])
+  assert.deepEqual(context.envState, { operatingSystem: 'synthetic-os', currentWorkingDirectory: '/synthetic', timezoneOffset: -480,
+    environmentVariables: [{ key: 'SYNTHETIC_KEY', value: 'SYNTHETIC_VALUE' }] })
+  assert.equal(request.body.includes('ignored'), false)
+  assert.deepEqual(context.additionalContext, [{ name: '', description: '' }], 'required strings need not invent an unsupported minimum length')
+})
+
+test('malformed known editor and environment fields fail before sending', async () => {
+  for (const context of [
+    { editorState: [] }, { editorState: { document: { text: 'SYNTHETIC_PRIVATE' } } },
+    { editorState: { document: { relativeFilePath: 'synthetic.ts', programmingLanguage: 'typescript' } } },
+    { editorState: { relevantDocuments: {} } }, { editorState: { workspaceFolders: [7] } },
+    { editorState: { useRelevantDocuments: 'true' } },
+    { editorState: { cursorState: { position: { line: 1 }, range: {} } } },
+    { editorState: { cursorState: { position: { line: 1, character: NaN } } } },
+    { envState: { operatingSystem: {} } }, { envState: { timezoneOffset: Infinity } },
+    { envState: { environmentVariables: { SYNTHETIC_PRIVATE: true } } }
+  ]) {
+    const original = payload()
+    original.conversationState.currentMessage.userInputMessage.userInputMessageContext = context
+    const result = await run(null, { payload: original })
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.errors[0]?.code, 'invalid_payload')
+    assert.doesNotMatch(result.errors[0].message, /SYNTHETIC_PRIVATE/)
+  }
+})
+
+test('client attribution is explicit, trimmed, bounded and exclusive to the Runtime header', async () => {
+  const request = buildRuntimeRequest(account(), payload(), { clientAttribution: ' kiro-cli ' })
+  assert.equal(request.headers['x-amzn-kiro-client-attribution'], 'kiro-cli')
+  assert.equal(request.headers['x-amzn-kiro-attempt'], '1;max=1')
+  assert.equal(request.headers['x-amzn-kiro-fallback'], '0;max=0')
+  for (const clientAttribution of [undefined, '', '   ']) {
+    assert.equal(buildRuntimeRequest(account(), payload(), { clientAttribution }).headers['x-amzn-kiro-client-attribution'], undefined)
+  }
+  for (const name of ['x-amzn-kiro-token', 'x-amzn-kiro-token-type', 'x-amzn-kiro-user-agent', 'x-amzn-kiro-attest-version',
+    'x-amzn-kiro-session-id', 'x-amzn-kiro-agent-presentation', 'x-amzn-kiro-execution-id', 'x-amzn-kiro-agent-name']) {
+    assert.equal(request.headers[name], undefined)
+  }
+  assert.equal(request.body.includes('clientAttribution'), false)
+  for (const clientAttribution of ['kiro-cli\r\nAuthorization: injected', 'kiro\n', 'bad value', 'x'.repeat(129), 7, null]) {
+    const result = await run(null, { clientAttribution })
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.errors.length, 1)
+    assert.equal(result.errors[0].code, 'invalid_context')
+    assert.doesNotMatch(result.errors[0].message, /injected/)
+  }
+})
+
 test('service profile and current official provider defaults are retained; arbitrary payload profiles are ignored', () => {
   const arn = 'arn:aws:codewhisperer:ap-northeast-1:123456789012:profile/synthetic'
   assert.equal(buildRuntimeRequest(account({ profileArn: arn }), payload()).url, 'https://runtime.ap-northeast-1.kiro.dev/')
@@ -148,8 +250,8 @@ test('bad CRC, truncated frames, malformed JSON and unfinished tools fail closed
   }
 })
 
-test('HTTP 403 and 429 never replay, expose raw body or pretend every forbidden error is refreshable', async () => {
-  for (const status of [403, 429]) {
+test('HTTP 401, 402, 403 and 429 never replay or expose raw error bodies', async () => {
+  for (const status of [401, 402, 403, 429]) {
     let count = 0
     const result = await run(null, { fetcher: async () => { count++; return new Response('FAKE_ACCESS synthetic@example.invalid', { status, headers: { 'x-amzn-kiro-ratelimit-retry-after': '1500' } }) } })
     assert.equal(count, 1)

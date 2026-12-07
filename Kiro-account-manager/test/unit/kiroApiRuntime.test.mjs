@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { isRetiredModelId, ModelRequestError } from '../../src/shared/modelCatalog.ts'
 import { executeRuntimeRequest } from '../../src/main/proxy/kiroRuntime.ts'
+import { ToolNameRegistry } from '../../src/main/proxy/toolNameRegistry.ts'
 
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
@@ -13,6 +14,13 @@ const tree = ts.createSourceFile('kiroApi.ts', source, ts.ScriptTarget.Latest, t
 const functions = ['callKiroApiStream', 'callKiroApi', 'isCodeWhispererModelId', 'normalizeClaudeVersion', 'mapModelId']
 const modelMap = tree.statements.find(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(item => item.name.getText(tree) === 'MODEL_ID_MAP')).getText(tree)
 const declarations = tree.statements.filter(node => ts.isFunctionDeclaration(node) && functions.includes(node.name?.text)).map(node => node.getText(tree).replace(/^export /, '')).join('\n')
+const builderStart = tree.statements.findIndex(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(item => item.name.getText(tree) === 'HELLO_MESSAGE'))
+const builderEnd = tree.statements.findIndex(node => ts.isFunctionDeclaration(node) && node.name?.text === 'buildKiroPayload')
+const builderDeclarations = tree.statements.slice(builderStart, builderEnd + 1).map(node => node.getText(tree).replace(/^export /, '')).join('\n')
+const translatorTree = ts.createSourceFile('translator.ts', readFileSync(new URL('../../src/main/proxy/translator.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
+const translatorFunctions = ['openaiToKiro', 'extractOpenAIContent', 'convertOpenAITools', 'buildThinkingFields', 'toKiroCachePoint', 'mergeCachePoint']
+const translatorDeclarations = translatorTree.statements.filter(node => ts.isFunctionDeclaration(node) && translatorFunctions.includes(node.name?.text))
+  .map(node => node.getText(translatorTree).replace(/^export /, '')).join('\n')
 
 function crc32(bytes) {
   let value = 0xffffffff
@@ -40,8 +48,9 @@ const account = { id: 'synthetic', accessToken: 'SYNTHETIC_ACCESS', provider: 'E
 const payload = { conversationState: { conversationId: 'synthetic-session', chatTriggerType: 'MANUAL', currentMessage: { userInputMessage: { content: 'Synthetic input', modelId: 'synthetic-model', origin: 'AI_EDITOR' } } } }
 function harness(fetcher) {
   const context = vm.createContext({ executeRuntimeRequest, fetchWithProxy: fetcher, configuredAgentMode: 'spec', logStreamEvents: false,
-    countTokens: () => 1, isRetiredModelId, ModelRequestError, console })
-  vm.runInContext(ts.transpileModule(modelMap + '\n' + declarations, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context)
+    countTokens: () => 1, isRetiredModelId, ModelRequestError, console, ToolNameRegistry, KIRO_CACHE_POINT: { type: 'default' },
+    uuidv4: () => 'synthetic-id', resolveConversationId: () => 'synthetic-session', enableTokenBufferReserve: false, payloadSizeLimitKB: 1536 })
+  vm.runInContext(ts.transpileModule(modelMap + '\n' + declarations + '\n' + builderDeclarations + '\n' + translatorDeclarations, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context)
   return context
 }
 
@@ -88,6 +97,32 @@ test('actual streaming and nonstream wrappers retain per-call mode attribution w
   assert.equal(errors.length, 0)
   assert.deepEqual(calls.map(init => init.headers['x-amzn-kiro-mode-identifier']), ['quick-spec', undefined, 'bug-fix'])
   for (const call of calls) assert.equal(JSON.parse(call.body).conversationState.agentTaskType, 'spectask')
+})
+
+test('actual OpenAI translator, payload builder and both wrappers carry explicit metadata and additional context to Runtime', async () => {
+  const calls = [], errors = []
+  const api = harness(async (_url, init) => {
+    calls.push(init)
+    return new Response(frame('assistantResponseEvent', { content: 'Synthetic reply' }))
+  })
+  const requestContext = { clientAttribution: ' kiro-crew ', additionalContext: [
+    { name: 'SYNTHETIC_CONTEXT', description: 'Synthetic description', innerContext: 'Synthetic content' }
+  ], editorState: { cursorState: { position: { line: 1, character: 2 } } } }
+  const built = api.openaiToKiro({ model: 'synthetic-model', messages: [{ role: 'user', content: 'Synthetic input' }], kiro_context: requestContext })
+  await api.callKiroApiStream(account, built, () => {}, () => {}, error => errors.push(error))
+  await api.callKiroApi(account, built)
+  await api.callKiroApi(account, payload)
+  await api.callKiroApi(account, built, undefined, { clientAttribution: 'kiro-cli' })
+  assert.equal(errors.length, 0)
+  assert.deepEqual(calls.map(init => init.headers['x-amzn-kiro-client-attribution']), ['kiro-crew', 'kiro-crew', undefined, 'kiro-cli'])
+  for (const index of [0, 1, 3]) {
+    const wire = JSON.parse(calls[index].body)
+    assert.deepEqual(wire.conversationState.currentMessage.userInputMessage.userInputMessageContext.additionalContext, requestContext.additionalContext)
+    assert.deepEqual(wire.conversationState.currentMessage.userInputMessage.userInputMessageContext.editorState, requestContext.editorState)
+    assert.equal(wire.runtimeContext, undefined)
+    assert.equal(calls[index].body.includes('clientAttribution'), false)
+    assert.equal(calls[index].headers['amz-sdk-request'], 'attempt=1; max=1')
+  }
 })
 
 test('real wrapper never replays after partial text followed by an upstream error', async () => {

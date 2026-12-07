@@ -1,4 +1,4 @@
-// Kiro IDE 1.4.121 / Agent 1.1.787: Runtime's actual AWS JSON 1.0 serializer,
+// Kiro IDE 1.6.42: Runtime's actual AWS JSON 1.0 serializer,
 // request mode attribution and single-transport attempt/fallback headers.
 // No Electron/store/system side effects; the HTTP seam is injectable for offline tests.
 import type { KiroPayload, KiroToolUse, KiroUsage, ProxyAccount } from './types'
@@ -33,13 +33,87 @@ const object = (value: unknown): value is JsonObject => value !== null && typeof
 const pick = (value: unknown, names: readonly string[]): JsonObject => object(value)
   ? Object.fromEntries(names.filter(name => value[name] !== undefined).map(name => [name, value[name]])) : {}
 
+const invalidContextPayload = (): never => { throw new KiroRuntimeError('invalid_payload', 'Invalid Runtime message context') }
+function contextObject(value: unknown, names: readonly string[]): JsonObject {
+  if (!object(value)) return invalidContextPayload()
+  return pick(value, names)
+}
+function stringFields(value: JsonObject, names: readonly string[]): void {
+  for (const name of names) if (value[name] !== undefined && typeof value[name] !== 'string') invalidContextPayload()
+}
+function contextList(value: unknown, serialize: (item: unknown) => JsonObject): JsonObject[] {
+  if (!Array.isArray(value)) return invalidContextPayload()
+  return value.map(serialize)
+}
+function positionForRuntime(value: unknown): JsonObject {
+  const position = contextObject(value, ['line', 'character'])
+  if (![position.line, position.character].every(item => typeof item === 'number' && Number.isFinite(item))) invalidContextPayload()
+  return position
+}
+function documentForRuntime(value: unknown, relevant = false): JsonObject {
+  const document = contextObject(value, ['relativeFilePath', 'programmingLanguage', 'text', 'documentSymbols', ...(relevant ? ['type'] : [])])
+  if (typeof document.relativeFilePath !== 'string') invalidContextPayload()
+  stringFields(document, ['text', 'type'])
+  if (document.programmingLanguage !== undefined) {
+    const language = contextObject(document.programmingLanguage, ['languageName'])
+    if (typeof language.languageName !== 'string') invalidContextPayload()
+    document.programmingLanguage = language
+  }
+  if (document.documentSymbols !== undefined) document.documentSymbols = contextList(document.documentSymbols, item => {
+    const symbol = contextObject(item, ['name', 'type', 'source'])
+    if (typeof symbol.name !== 'string' || typeof symbol.type !== 'string') invalidContextPayload()
+    stringFields(symbol, ['source'])
+    return symbol
+  })
+  return document
+}
+function contextForRuntime(value: unknown): JsonObject {
+  const context = pick(value, ['editorState', 'envState', 'additionalContext', 'toolResults', 'tools'])
+  if (context.editorState !== undefined) {
+    const editor = contextObject(context.editorState, ['document', 'cursorState', 'relevantDocuments', 'useRelevantDocuments', 'workspaceFolders'])
+    if (editor.document !== undefined) editor.document = documentForRuntime(editor.document)
+    if (editor.relevantDocuments !== undefined) editor.relevantDocuments = contextList(editor.relevantDocuments, item => documentForRuntime(item, true))
+    if (editor.cursorState !== undefined) {
+      const cursor = contextObject(editor.cursorState, ['position', 'range'])
+      if (Object.keys(cursor).length !== 1) invalidContextPayload()
+      if (cursor.position !== undefined) cursor.position = positionForRuntime(cursor.position)
+      if (cursor.range !== undefined) {
+        const range = contextObject(cursor.range, ['start', 'end'])
+        cursor.range = { start: positionForRuntime(range.start), end: positionForRuntime(range.end) }
+      }
+      editor.cursorState = cursor
+    }
+    if (editor.useRelevantDocuments !== undefined && typeof editor.useRelevantDocuments !== 'boolean') invalidContextPayload()
+    if (editor.workspaceFolders !== undefined && (!Array.isArray(editor.workspaceFolders) || editor.workspaceFolders.some(folder => typeof folder !== 'string'))) invalidContextPayload()
+    context.editorState = editor
+  }
+  if (context.envState !== undefined) {
+    const environment = contextObject(context.envState, ['operatingSystem', 'currentWorkingDirectory', 'environmentVariables', 'timezoneOffset'])
+    stringFields(environment, ['operatingSystem', 'currentWorkingDirectory'])
+    if (environment.timezoneOffset !== undefined && (typeof environment.timezoneOffset !== 'number' || !Number.isFinite(environment.timezoneOffset))) invalidContextPayload()
+    if (environment.environmentVariables !== undefined) environment.environmentVariables = contextList(environment.environmentVariables, item => {
+      const variable = contextObject(item, ['key', 'value'])
+      stringFields(variable, ['key', 'value'])
+      return variable
+    })
+    context.envState = environment
+  }
+  if (context.additionalContext !== undefined) context.additionalContext = contextList(context.additionalContext, item => {
+    const entry = contextObject(item, ['name', 'description', 'innerContext'])
+    if (typeof entry.name !== 'string' || typeof entry.description !== 'string') invalidContextPayload()
+    stringFields(entry, ['innerContext'])
+    return entry
+  })
+  return context
+}
+
 /** SDK schema serialization omits fields absent from the current model. */
 function messageForRuntime(value: unknown): JsonObject {
   if (!object(value)) throw new KiroRuntimeError('invalid_payload', 'Invalid Runtime conversation message')
   if (object(value.userInputMessage)) {
     const message = pick(value.userInputMessage, ['content', 'modelId', 'origin', 'images', 'documents'])
     if (typeof message.content !== 'string' || typeof message.origin !== 'string') throw new KiroRuntimeError('invalid_payload', 'Invalid Runtime user message')
-    const context = pick(value.userInputMessage.userInputMessageContext, ['editorState', 'envState', 'cursorState', 'toolResults', 'tools'])
+    const context = contextForRuntime(value.userInputMessage.userInputMessageContext)
     if (Object.keys(context).length > 0) message.userInputMessageContext = context
     return { userInputMessage: message }
   }
@@ -52,6 +126,8 @@ function messageForRuntime(value: unknown): JsonObject {
 export interface RuntimeCallContext {
   /** Resolved mode for this call, when its caller has an explicit mode source. */
   modeIdentifier?: string
+  /** Explicit per-call source; omitted when no client attribution was supplied. */
+  clientAttribution?: string
 }
 
 export interface RuntimeRequestOptions extends RuntimeCallContext {
@@ -85,6 +161,14 @@ export function buildRuntimeRequest(account: ProxyAccount, original: KiroPayload
       (typeof modeIdentifier !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(modeIdentifier))) {
     throw new KiroRuntimeError('invalid_context', 'Invalid Runtime mode context')
   }
+  if (options.clientAttribution !== undefined && (typeof options.clientAttribution !== 'string' ||
+      /[\u0000-\u001f\u007f]/.test(options.clientAttribution) || options.clientAttribution.length > 256)) {
+    throw new KiroRuntimeError('invalid_context', 'Invalid Runtime client attribution')
+  }
+  const clientAttribution = options.clientAttribution?.trim()
+  if (clientAttribution && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(clientAttribution)) {
+    throw new KiroRuntimeError('invalid_context', 'Invalid Runtime client attribution')
+  }
   const conversationState = pick(state, ['chatTriggerType', 'conversationId', 'agentContinuationId', 'agentTaskType', 'rootConversationId'])
   // The official SPEC_TASK enum serializes as "spectask", not "SPEC_TASK".
   // Explicit call context has the same precedence as the client's mode baggage.
@@ -117,6 +201,7 @@ export function buildRuntimeRequest(account: ProxyAccount, original: KiroPayload
     'x-amzn-kiro-fallback': '0;max=0'
   }
   if (modeIdentifier) headers['x-amzn-kiro-mode-identifier'] = modeIdentifier
+  if (clientAttribution) headers['x-amzn-kiro-client-attribution'] = clientAttribution
   if (account.authMethod === 'external_idp' || account.provider === 'ExternalIdp') headers.TokenType = 'EXTERNAL_IDP'
   else if (account.authMethod?.toLowerCase() === 'idc' || ['BuilderId', 'Enterprise', 'IAM_SSO', 'AWSIdC', 'Internal'].includes(account.provider ?? '')) headers.TokenType = 'SSO_OIDC'
   let body: string

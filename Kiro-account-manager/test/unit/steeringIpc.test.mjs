@@ -6,7 +6,7 @@ import { posix, win32, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { createSteeringFiles, steeringFileFailure, validateSteeringFilename } from '../../src/main/steeringFiles.ts'
-import { kiroMemoryLocation, readKiroSettingsDocument } from '../../src/main/kiroSettings.ts'
+import { kiroMemoryLocation, kiroReviewerSupported, readKiroSettingsDocument } from '../../src/main/kiroSettings.ts'
 import { requireTrustedMainWindow } from '../../src/main/trustedIpc.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
@@ -59,7 +59,7 @@ function harness(fixture) {
   const context = vm.createContext({ handlers: {}, requireTrustedMainWindow, createSteeringFiles: home => createSteeringFiles(home, fs, fixture.path), steeringFileFailure,
     mainWindow: window, join, __dirname: dirname, is: { dev: false }, process: { env: {} },
     resolveKiroSettingsTarget: async () => ({ homeDir: fixture.home, type: 'default', settingsPath: fixture.path.join(fixture.home, 'settings.json') }),
-    inspectKiroSettingsVersion: async () => undefined, kiroMemoryLocation, readKiroSettingsDocument, parseKiroSettingsObject: () => ({}), kiroSettingsFailure: () => 'Cannot load settings',
+    inspectKiroSettingsVersion: async () => undefined, kiroMemoryLocation, kiroReviewerSupported, readKiroSettingsDocument, parseKiroSettingsObject: () => ({}), kiroSettingsFailure: () => 'Cannot load settings',
     kiroInstanceService: {}, console: { log() {}, error() {} }, shell: { openPath: async () => { calls.push('open-shell'); return '' } },
     require: name => name === 'fs' ? fs : name === 'path' ? fixture.path : { homedir: () => fixture.home } })
   const code = [...handlers].map(([channel, handler]) => `handlers[${JSON.stringify(channel)}] = ${handler};`).join('\n')
