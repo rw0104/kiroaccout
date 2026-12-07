@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -12,6 +13,62 @@ import { CrewModelRepairService, type CrewRepairInstallation } from '../../src/m
 
 const resourcesRoot = fileURLToPath(new URL('../../resources/crew-model-repair', import.meta.url))
 const originals = fileURLToPath(new URL('../fixtures/crew-model-repair/0.12.2/src/kiro_crew', import.meta.url))
+function nativeFixture(t: test.TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'crew-native-catalog-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const install = join(root, 'official'), bundleDirectory = join(install, 'resources/backend-dist/kirocrew-backend')
+  const packageRoot = join(bundleDirectory, 'Lib/site-packages/kiro_crew')
+  mkdirSync(packageRoot, { recursive: true })
+  const localResources = join(root, 'resources'); cpSync(resourcesRoot, localResources, { recursive: true })
+  const manifest = JSON.parse(readFileSync(join(localResources, 'manifest.json'), 'utf8'))
+  for (const check of manifest.upstreamContracts[0].checks) {
+    const target = join(packageRoot, check.target), content = `SYNTHETIC_NATIVE_MODEL_CONTRACT:${check.target}`
+    mkdirSync(dirname(target), { recursive: true }); writeFileSync(target, content)
+    check.sha256 = createHash('sha256').update(content).digest('hex')
+  }
+  writeFileSync(join(localResources, 'manifest.json'), JSON.stringify(manifest))
+  const executablePath = join(install, 'KiroCrew.exe'), pythonExecutable = join(bundleDirectory, 'python.exe')
+  writeFileSync(executablePath, 'SYNTHETIC_APPLICATION'); writeFileSync(pythonExecutable, 'SYNTHETIC_PYTHON')
+  const installation: CrewRepairInstallation = { executablePath, pythonExecutable, bundleDirectory, version: '0.14.2', revision: 'native-generation' }
+  let running = false
+  const service = new CrewModelRepairService({ resourcesRoot: localResources, backupRoot: join(root, 'backups'),
+    installation: async () => installation, assertStopped: async () => {
+      if (running) throw Object.assign(new Error('client-running'), { code: 'client-running' })
+    }, replace: () => { throw new Error('Native catalog must never be patched') } })
+  return { root, packageRoot, installation, service, setRunning: () => { running = true }, checks: manifest.upstreamContracts[0].checks }
+}
+
+test('verified native Crew catalogs need no patch, backup, restore or client shutdown', async t => {
+  const f = nativeFixture(t)
+  const before = f.checks.map((check: { target: string }) => readFileSync(join(f.packageRoot, check.target)))
+  const state = await f.service.inspect()
+  assert.equal(state.status, 'upstream-fixed'); assert.equal(state.ready, true)
+  assert.equal(state.canRepair, false); assert.equal(state.canRestore, false)
+  await assert.rejects(f.service.repair(state.revision!), { code: 'unsupported-contract' })
+  await assert.rejects(f.service.restore(state.revision!), { code: 'unsupported-contract' })
+  f.setRunning()
+  assert.equal((await f.service.inspect()).status, 'upstream-fixed')
+  assert.equal((await f.service.inspectReadiness()).ready, true)
+  assert.equal(existsSync(join(f.root, 'backups')), false)
+  assert.deepEqual(f.checks.map((check: { target: string }) => readFileSync(join(f.packageRoot, check.target))), before)
+})
+
+test('native catalog readiness rejects changed code, missing compressed frontend and unknown versions', async t => {
+  const f = nativeFixture(t)
+  const target = join(f.packageRoot, 'acp/session_handle_model_selection.py'), original = readFileSync(target)
+  const ready = await f.service.inspectReadiness()
+  writeFileSync(target, '# SYNTHETIC_UNVERIFIED_CHANGE')
+  assert.equal((await f.service.inspectReadiness()).ready, false)
+  await assert.rejects(f.service.repair(ready.revision!), { code: 'installation-changed' })
+  writeFileSync(target, original)
+  f.installation.version = '0.14.3'
+  assert.equal((await f.service.inspectReadiness()).ready, false)
+  f.installation.version = '0.14.2'
+  const compressed = f.checks.find((check: { target: string }) => check.target.endsWith('.br'))
+  rmSync(join(f.packageRoot, compressed.target))
+  assert.equal((await f.service.inspectReadiness()).ready, false)
+  assert.equal(existsSync(join(f.root, 'backups')), false)
+})
 function fixture(t: test.TestContext, options: { localResources?: boolean; version?: '0.12.0' | '0.12.2' } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'crew-native-repair-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -88,6 +145,21 @@ test('official updates and third-party edits invalidate snapshots and never rece
   writeFileSync(f.installation.executablePath, 'SYNTHETIC_NEW_OFFICIAL_EXE')
   await assert.rejects(f.service.restore(repaired.revision!), { code: 'installation-changed' })
   assert.equal((await f.service.inspect()).canRestore, false)
+})
+
+test('a native Crew version containing complete legacy model files can never receive the legacy patch', async t => {
+  const f = fixture(t)
+  const legacy = readFileSync(join(f.packageRoot, 'acp/session_handle_updates.py'))
+  assert.equal((await f.service.inspect()).canRepair, true)
+  f.installation.version = '0.14.2'
+  f.installation.revision = 'native-update-with-legacy-leftovers'
+  const state = await f.service.inspect()
+  assert.equal(state.status, 'unsupported'); assert.equal(state.ready, false)
+  assert.equal(state.canRepair, false); assert.equal(state.canRestore, false)
+  await assert.rejects(f.service.repair(state.revision!), { code: 'unsupported-contract' })
+  await assert.rejects(f.service.restore(state.revision!), { code: 'unsupported-contract' })
+  assert.deepEqual(readFileSync(join(f.packageRoot, 'acp/session_handle_updates.py')), legacy)
+  assert.equal(existsSync(join(f.root, 'backups')), false)
 })
 
 test('a newer patch version with the exact same verified source contract remains repairable', async t => {

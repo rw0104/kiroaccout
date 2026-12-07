@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os'
 import { assertCrewAccessContract, assertVerifiedCliAccessVersion, crewAccessContractDigest, crewAccessContractFiles, CREW_ACCESS_CONTRACT_FILES } from '../../src/main/clientCompatibility'
 
 test('the verified native CLI matrix accepts current tested contracts and rejects unknown versions', () => {
-  for (const version of ['3.1.0', '3.2.1']) assert.doesNotThrow(() => assertVerifiedCliAccessVersion(version))
-  for (const version of ['', '3.2.2', '4.0.0', '3.2.1-preview', '3.2.1\n']) {
+  for (const version of ['3.1.0', '3.2.1', '3.8.2']) assert.doesNotThrow(() => assertVerifiedCliAccessVersion(version))
+  for (const version of ['', '3.2.2', '3.8.3', '4.0.0', '3.2.1-preview', '3.2.1\n']) {
     assert.throws(() => assertVerifiedCliAccessVersion(version), { code: 'unsupported-client-version' })
   }
 })

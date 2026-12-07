@@ -22,6 +22,7 @@ export interface CrewModelRepairDependencies {
 }
 interface RepairFile { target: string; resource: string; beforeSha256: string | null; afterSha256: string; normalized: boolean }
 interface RepairContract { id: string; testedVersion: string; upstreamCommit: string; frontendEvent: string; files: RepairFile[]; checks?: Array<{ target: string; sha256: string }> }
+interface UpstreamContract { id: string; testedVersion: string; upstreamCommit: string; checks: Array<{ target: string; sha256: string }> }
 interface ObservedFile { definition: RepairFile; path: string; bytes?: Buffer; rawHash: string | null; normalizedHash: string | null; patched: Buffer }
 interface JournalFile { target: string; beforeSha256: string | null; afterSha256: string; backup: string | null }
 interface Journal { schemaVersion: 1; installationKey: string; contractId: string; state: 'prepared' | 'applied' | 'restored' | 'interrupted'; files: JournalFile[] }
@@ -32,7 +33,8 @@ interface Snapshot {
   revision: string
   files: ObservedFile[]
   contract?: RepairContract
-  kind: 'original' | 'patched' | 'mixed' | 'unknown'
+  upstreamContract?: UpstreamContract
+  kind: 'original' | 'patched' | 'mixed' | 'unknown' | 'upstream'
   journal?: Journal
   guards: Map<string, string | null>
 }
@@ -88,12 +90,13 @@ function inside(root: string, relative: string): string {
 export class CrewModelRepairService {
   private readonly deps: CrewModelRepairDependencies
   private readonly contracts: RepairContract[]
+  private readonly upstreamContracts: UpstreamContract[]
   private pending = false
   constructor(deps: CrewModelRepairDependencies) {
     if (!isAbsolute(deps.resourcesRoot) || !isAbsolute(deps.backupRoot)) fail('invalid-configuration')
     this.deps = deps
     const manifest = JSON.parse(boundedFile(join(deps.resourcesRoot, 'manifest.json'))!.toString()) as {
-      schemaVersion?: number; license?: string; upstream?: string; contracts?: RepairContract[]
+      schemaVersion?: number; license?: string; upstream?: string; contracts?: RepairContract[]; upstreamContracts?: UpstreamContract[]
     }
     if (manifest.schemaVersion !== 1 || manifest.license !== 'Apache-2.0' || manifest.upstream !== 'https://github.com/kirodotdev/KiroCrew' ||
         !Array.isArray(manifest.contracts) || manifest.contracts.length < 1 || manifest.contracts.length > 16) fail('invalid-resources')
@@ -112,6 +115,16 @@ export class CrewModelRepairService {
       }
     }
     this.contracts = manifest.contracts
+    const upstream = manifest.upstreamContracts ?? []
+    if (!Array.isArray(upstream) || upstream.length > 16) fail('invalid-resources')
+    for (const contract of upstream) {
+      if (!/^[A-Za-z0-9.-]{1,100}$/.test(contract.id) || !/^\d+\.\d+\.\d+$/.test(contract.testedVersion) ||
+          !/^[a-f0-9]{40}$/.test(contract.upstreamCommit) || !Array.isArray(contract.checks) ||
+          contract.checks.length < 1 || contract.checks.length > 32 ||
+          contract.checks.some(check => !pathText(check.target) || !hex(check.sha256)) ||
+          new Set(contract.checks.map(check => check.target)).size !== contract.checks.length) fail('invalid-resources')
+    }
+    this.upstreamContracts = upstream
   }
 
   private backupDirectory(key: string): string {
@@ -156,6 +169,28 @@ export class CrewModelRepairService {
     const installationKey = digest(JSON.stringify([fileIdentity(installation.executablePath), fileIdentity(installation.pythonExecutable), installation.version]))
     const packageRoot = join(installation.bundleDirectory, 'Lib/site-packages/kiro_crew')
     regularDirectory(packageRoot)
+    // New official implementations own their catalog lifecycle. Admit only a
+    // verified version AND exact backend/frontend contract; never install an old patch.
+    const observedUpstream: unknown[] = []
+    for (const candidate of this.upstreamContracts) {
+      if (installation.version !== candidate.testedVersion) continue
+      const guards = new Map(candidate.checks.map(check => {
+        const bytes = boundedFile(inside(packageRoot, check.target), true)
+        return [check.target, bytes ? digest(bytes) : null] as const
+      }))
+      observedUpstream.push([candidate.id, [...guards]])
+      if (candidate.checks.every(check => guards.get(check.target) === check.sha256)) {
+        return { installation, installationKey, packageRoot, files: [], kind: 'upstream', upstreamContract: candidate, guards,
+          revision: digest(JSON.stringify([installationKey, installation.revision, candidate.id, [...guards]])) }
+      }
+    }
+    // An official update may leave an entire old catalog implementation behind.
+    // A recognized native version must not fall back to an obsolete patch even
+    // if those leftover files happen to match a previous repair contract exactly.
+    if (observedUpstream.length > 0) return {
+      installation, installationKey, packageRoot, files: [], kind: 'unknown', guards: new Map(),
+      revision: digest(JSON.stringify([installationKey, installation.revision, observedUpstream]))
+    }
     let contract: RepairContract | undefined, files: ObservedFile[] = [], kind: Snapshot['kind'] = 'unknown', guards = new Map<string, string | null>()
     const allObserved: unknown[] = []
     for (const candidate of this.contracts) {
@@ -187,6 +222,12 @@ export class CrewModelRepairService {
   }
 
   private state(snapshot: Snapshot | undefined, code?: string): ClientModelRepairState {
+    if (snapshot?.kind === 'upstream' && (!code || code === 'client-running')) return {
+      ready: true, canRepair: false, canRestore: false, status: 'upstream-fixed',
+      version: snapshot.installation.version, revision: snapshot.revision,
+      message: '此官方 Crew 已原生支持异步模型目录，无需安装修复；可用模型以官方引擎返回为准。',
+      messageEn: 'This official Crew supports asynchronous model catalogs natively. No repair is needed; available models come from its engine.'
+    }
     const ready = snapshot?.kind === 'patched' && snapshot.journal?.state !== 'prepared' && snapshot.journal?.state !== 'interrupted'
     const base = { ready, canRepair: false, canRestore: false,
       ...(snapshot ? { version: snapshot.installation.version, revision: snapshot.revision } : {}) }

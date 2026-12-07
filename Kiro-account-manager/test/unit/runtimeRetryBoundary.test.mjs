@@ -27,7 +27,7 @@ function retryHarness() {
 }
 
 test('actual proxy retry boundary never refreshes, switches accounts or replays a Runtime failure', async () => {
-  for (const fields of [{ retryable: false, upstreamStatus: 403 }, { outputStarted: true, upstreamStatus: 503 }]) {
+  for (const fields of [...[401, 402, 403, 429].map(upstreamStatus => ({ retryable: false, upstreamStatus })), { outputStarted: true, upstreamStatus: 503 }]) {
     const harness = retryHarness()
     let calls = 0
     const error = Object.assign(new Error('Runtime failure'), fields)

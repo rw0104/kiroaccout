@@ -311,9 +311,20 @@ test('official Crew TokenStore stores usable access-only, preserves generations 
     const firstAccess = token()
     const firstRevision = await adapter.write(firstAccess, await adapter.readRevision(), () => {}, context)
     assert.equal(firstRevision, await adapter.readRevision())
-    assert.deepEqual(JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8')), {
-      ...baseConfig, agent: { ...baseConfig.agent, kas_bundle: true }
-    })
+    const savedConfig = JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8'))
+    // Crew 0.14.2 audits vault reads through its official config loader. On a
+    // never-opened config that loader migrates the default agent and version stamp.
+    // Preserve that official behavior, while checking every user-supplied field.
+    assert.deepEqual(savedConfig.agent, { ...baseConfig.agent, kas_bundle: true })
+    assert.deepEqual(savedConfig.ui, baseConfig.ui)
+    assert.deepEqual(savedConfig.custom, baseConfig.custom)
+    assert.deepEqual(Object.keys(savedConfig).filter(key => !['agent', 'ui', 'custom', 'agents', 'default_agent', 'meta'].includes(key)), [])
+    if (savedConfig.agents !== undefined) {
+      assert.equal(savedConfig.default_agent, 'default')
+      assert.deepEqual(Object.keys(savedConfig.agents), ['default'])
+      assert.equal(savedConfig.agents.default.kiro_agent, 'kirocrew')
+      assert.equal(savedConfig.meta.lastTouchedVersion, '0.14.2')
+    }
     assert.equal(readFileSync(join(options.dataHome, 'config.local.json'), 'utf8'), overlay)
     const signedIn = readFileSync(join(options.dataHome, 'kas', 'signed-in'), 'utf8')
     const signedOut = readFileSync(join(options.dataHome, 'kas', 'signed-out'), 'utf8')
@@ -322,6 +333,8 @@ test('official Crew TokenStore stores usable access-only, preserves generations 
     assert.notEqual(secondRevision, firstRevision)
     assert.equal(readFileSync(join(options.dataHome, 'kas', 'signed-in'), 'utf8'), signedIn)
     assert.equal(readFileSync(join(options.dataHome, 'kas', 'signed-out'), 'utf8'), signedOut)
+    assert.deepEqual(JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8')), savedConfig,
+      'a background access-token rotation must not alter the migrated user configuration')
     await adapter.write({ ...rotation, accessToken: 'SYNTHETIC_OTHER_ACCOUNT' }, secondRevision, () => {},
       { ...context, accountId: 'different-synthetic-account',
         principalFingerprint: accessPrincipalFingerprint({ provider: 'Github', principalId: principalB })! })

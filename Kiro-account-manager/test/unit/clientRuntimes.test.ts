@@ -80,6 +80,41 @@ test('unchanged real installation files reuse the validated runtime and stable a
   assert.equal(f.writes.length, 0)
 })
 
+test('CLI 3.8.2 discovery uses a system installation when the per-user registration is stale', async t => {
+  const f = fixture(t)
+  const executablePath = f.install('system-cli', 'cli')
+  f.deps.readCliInstallations = async () => ({ user: join(f.directory, 'removed-cli'), system: dirname(executablePath) })
+  f.deps.readLocalDataHome = async () => join(f.directory, 'local')
+  f.probe(async () => ({ valid: true, publisher: 'CN=Amazon.com, Inc.', version: '3.8.2' }))
+  const runtime = await f.registry.get('cli')
+  assert.equal(runtime?.version, '3.8.2')
+  assert.deepEqual(f.probed, [executablePath])
+  assert.equal(f.writes.length, 0)
+})
+
+test('CLI discovery preserves a valid per-user installation ahead of the system installation', async t => {
+  const f = fixture(t)
+  const user = f.install('user-cli', 'cli'), system = f.install('system-cli', 'cli')
+  f.deps.readCliInstallations = async () => ({ user: dirname(user), system: dirname(system) })
+  f.deps.readLocalDataHome = async () => join(f.directory, 'local')
+  assert.ok(await f.registry.get('cli'))
+  assert.deepEqual(f.probed, [user])
+})
+
+test('CLI fallback recognizes the official Kiro-Cli system directory and still verifies its publisher', async t => {
+  const f = fixture(t)
+  const programFiles = join(f.directory, 'program-files')
+  f.deps.env!.ProgramFiles = programFiles
+  const executablePath = join(programFiles, 'Kiro-Cli/kiro-cli.exe')
+  f.put(executablePath, 'SYNTHETIC_SYSTEM_INSTALL')
+  f.deps.readCliInstallations = async () => ({ user: 'relative-invalid', system: join(f.directory, 'missing') })
+  f.deps.readLocalDataHome = async () => join(f.directory, 'local')
+  f.probe(async () => ({ valid: false, publisher: 'CN=SYNTHETIC_UNKNOWN', version: '3.8.2' }))
+  await assert.rejects(f.registry.get('cli'), /unverified-publisher/)
+  assert.deepEqual(f.probed, [executablePath])
+  assert.equal(f.writes.length, 0)
+})
+
 test('direct data-home configuration changes invalidate an already returned adapter synchronously', async t => {
   const f = fixture(t)
   const executablePath = f.install('cli', 'cli')

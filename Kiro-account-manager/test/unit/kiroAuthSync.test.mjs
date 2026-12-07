@@ -6,6 +6,7 @@ import vm from 'node:vm'
 import { normalizeCredentialRecord } from '../../src/shared/accountImport.ts'
 import * as registrationRecovery from '../../src/shared/oidcRegistration.ts'
 import * as connectionRules from '../../src/shared/kiroConnection.ts'
+import { resolveAccountProxyUrl } from '../../src/main/accountProxyBinding.ts'
 
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
@@ -453,7 +454,7 @@ test('the proactive renewal timer neither refreshes a signed-out IDE nor restore
     if (active) h.files.set(h.KIRO_AUTH_TOKEN_PATH, initialToken)
     let requests = 0
     const other = { ...initialToken, accessToken: 'SIMULATED_OTHER', refreshToken: 'SIMULATED_OTHER_REFRESH' }
-    const context = vm.createContext({ ...h, Date, proactiveRenewalEnabled: true,
+    const context = vm.createContext({ ...h, Date, proactiveRenewalEnabled: true, resolveAccountProxyUrl,
       console: { log() {}, warn() {} }, instanceAccountOwnership: { isBound: () => false },
       store: { get: () => ({ accounts: { demo: { credentials: base } } }),
         set: () => assert.fail('the central refresh service already persists a successful rotation') },

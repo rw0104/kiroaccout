@@ -27,6 +27,7 @@ import {
 interface KiroSettings {
   memory: KiroMemoryMode
   workflowsEnabled: boolean
+  codeReviewEnabled: boolean
   agentAutonomy: string
   modelSelection: string
   enableDebugLogs: boolean
@@ -76,6 +77,7 @@ const defaultDenyCommands = [
 const defaultSettings: KiroSettings = {
   memory: 'off',
   workflowsEnabled: false,
+  codeReviewEnabled: false,
   agentAutonomy: 'Autopilot',
   modelSelection: '',
   enableDebugLogs: false,
@@ -117,6 +119,7 @@ const mcpOptionsEn = [
 
 export function KiroSettingsPage() {
   const [memoryLocation, setMemoryLocation] = useState<KiroMemoryLocation>('unknown')
+  const [reviewerSupported, setReviewerSupported] = useState(false)
   const [settings, setSettings] = useState<KiroSettings>(defaultSettings)
   const baselineRef = useRef<KiroSettings>(defaultSettings)
   const [targetValue, setTargetValue] = useState('default')
@@ -208,6 +211,7 @@ export function KiroSettingsPage() {
     setTargetValue(value)
     setLoaded(false)
     setMemoryLocation('unknown')
+    setReviewerSupported(false)
     setLoading(true)
     setSaved(false)
     setError(null)
@@ -255,6 +259,7 @@ export function KiroSettingsPage() {
       if (requestId !== requestRef.current) return
       if (result.error || !result.settings) {
         setMemoryLocation('unknown')
+        setReviewerSupported(false)
         setError(result.error || (isEn ? 'Failed to load Kiro settings' : '加载 Kiro 设置失败'))
         setSettings(defaultSettings)
         setMcpConfig({ mcpServers: {} })
@@ -262,6 +267,7 @@ export function KiroSettingsPage() {
         return
       }
       setMemoryLocation(result.memoryLocation ?? 'unknown')
+      setReviewerSupported(result.reviewerSupported === true)
       {
         // 过滤掉 undefined 值，避免覆盖默认值
         const filteredSettings = Object.fromEntries(
@@ -740,9 +746,9 @@ export function KiroSettingsPage() {
                     : (isEn
                       ? 'Open Memories in the selected Kiro IDE and use its settings gear. Older versions open the Kiro Agent: Memory setting.'
                       : '请在所选 Kiro IDE 中打开 Memories（记忆）并点击设置齿轮。较早版本会打开 Kiro Agent: Memory 设置。')}</p>
-                {memoryLocation === 'settings-file' && <p className="text-sm text-muted-foreground mt-1">{isEn
-                  ? 'The CLI has its own Memory setting. Cloud sync is managed separately in Kiro and may be limited by your organization.'
-                  : 'CLI 的记忆设置独立管理。云同步可在 Kiro 中设置，并可能受组织限制。'}</p>}
+                <p className="text-sm text-muted-foreground mt-1">{isEn
+                  ? 'In IDE 1.6.2+ and CLI 3.8+, use the Memory settings to enable account-wide sync and import or export memories. Organization accounts require administrator approval. Crew can use synced memories through its separate Kiro Memory preview.'
+                  : 'IDE 1.6.2+ 和 CLI 3.8+ 可在记忆设置中开启账号级跨设备同步、导入和导出。组织账号需要管理员允许；Crew 可通过独立的 Kiro Memory 预览使用已同步的记忆。'}</p>
                 <button type="button" className="text-sm text-primary hover:underline mt-1" onClick={() => window.api.openExternal('https://kiro.dev/docs/memory/')}>{isEn ? 'Memory guide' : '记忆使用说明'}</button>
               </div>
               {memoryLocation === 'settings-file' && (
@@ -780,6 +786,30 @@ export function KiroSettingsPage() {
                 <button type="button" className="text-sm text-primary hover:underline" onClick={() => window.api.openExternal('https://kiro.dev/docs/workflows/')}>{isEn ? 'Workflows guide' : '工作流说明'}</button>
                 <button type="button" className="text-sm text-primary hover:underline" onClick={() => window.api.openExternal('https://kiro.dev/docs/hooks/types/#pre-compaction')}>{isEn ? 'Compaction Hooks guide' : '压缩前后 Hooks 说明'}</button>
               </div>
+            </div>
+
+            <div className="space-y-2 border-t pt-4">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <label htmlFor="kiro-reviewer-enabled" className="font-medium">{isEn ? 'Kiro reviewer (Preview)' : 'Kiro Reviewer（预览）'}</label>
+                  <p id="kiro-reviewer-hint" className="text-sm text-muted-foreground mt-1">{reviewerSupported
+                    ? (isEn ? 'Review branch changes before opening a pull request. Save this setting and reload the selected IDE window.' : '在创建拉取请求前审查分支改动。保存设置后，请重新加载所选 IDE 窗口。')
+                    : (isEn ? 'Requires a detected Kiro IDE 1.6.8 or later.' : '需要检测到 Kiro IDE 1.6.8 或更新版本。')}</p>
+                </div>
+                <Toggle
+                  id="kiro-reviewer-enabled"
+                  aria-describedby="kiro-reviewer-hint"
+                  disabled={loading || saving || !loaded || !reviewerSupported}
+                  checked={settings.codeReviewEnabled}
+                  onChange={checked => setSettings(prev => ({ ...prev, codeReviewEnabled: checked }))}
+                />
+              </div>
+              <p className="text-sm text-muted-foreground">{isEn
+                ? 'Requires an eligible paid plan and uses Kiro credits. Choose when reviews run in the Reviewer view. CLI enables Reviewer separately under /settings features, then runs /review.'
+                : '需要符合条件的付费套餐，并消耗 Kiro 额度。自动审查方式在 Reviewer 视图中设置；CLI 需在 /settings features 中单独启用，再运行 /review。'}</p>
+              <button type="button" className="text-sm text-primary hover:underline" onClick={() => window.api.openExternal('https://kiro.dev/changelog/ide/introducing-kiro-reviewer-preview/')}>
+                {isEn ? 'Reviewer guide' : 'Reviewer 使用说明'}
+              </button>
             </div>
 
             {/* Agent Autonomy */}

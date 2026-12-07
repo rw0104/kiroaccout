@@ -333,6 +333,23 @@ test('current IDE directs Memory changes to the selected IDE and displays an uns
   assert.match(text(tree), /new sessions/i)
 })
 
+test('Reviewer saves only its explicit change and cannot be edited for unsupported IDEs', async () => {
+  const ctx = harness({ getKiroSettings: async () => ({ settings: {}, memoryLocation: 'ide', reviewerSupported: true }) })
+  let tree = await ctx.ready()
+  assert.equal(byId(tree, 'kiro-reviewer-enabled').props.checked, false)
+  assert.equal(byId(tree, 'kiro-reviewer-enabled').props.disabled, false)
+  assert.equal(button(tree, 'Save').props.disabled, true)
+  byId(tree, 'kiro-reviewer-enabled').props.onChange(true)
+  tree = ctx.render()
+  await button(tree, 'Save').props.onClick()
+  assert.deepEqual(ctx.calls.save, [{ patch: { codeReviewEnabled: true }, target: { type: 'default' } }])
+  assert.match(text(tree), /paid plan/)
+  assert.match(text(tree), /account-wide sync/)
+  const unsupported = harness()
+  const oldTree = await unsupported.ready()
+  assert.equal(byId(oldTree, 'kiro-reviewer-enabled').props.disabled, true)
+})
+
 test('ignore file editor saves filenames and preserves an initial model absent from the catalog', async () => {
   const ctx = harness({ getKiroSettings: async () => ({ settings: { ignoreFiles: ['.gitignore'], modelSelection: 'saved-model' }, memoryLocation: 'ide' }),
     getKiroAvailableModels: async () => ({ models: [{ id: 'one', name: 'One', description: '' }] }) })

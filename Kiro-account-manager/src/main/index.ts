@@ -41,7 +41,7 @@ import { registerProxyPoolIpcHandlers } from './ipc/proxyPool'
 import { createWindowsKiroInstanceService, KiroInstanceError } from './kiroInstances'
 import { createWindowsKiroRuntime } from './kiroInstanceWindows'
 import { createWindowsKiroInstallationDiscovery } from './kiroInstanceDiscovery'
-import { readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject, resolveKiroSettingsTarget, kiroSettingsFailure, kiroMemoryLocation, shareKiroVersionInspection } from './kiroSettings'
+import { readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject, resolveKiroSettingsTarget, kiroSettingsFailure, kiroMemoryLocation, kiroReviewerSupported, shareKiroVersionInspection } from './kiroSettings'
 import { createSteeringFiles, steeringFileFailure } from './steeringFiles'
 import { requireTrustedMainWindow } from './trustedIpc'
 import { isMcpCommandServer, type KiroSettingsTarget, type McpCommandServer } from '../shared/kiroSettings'
@@ -1277,7 +1277,7 @@ async function getUsageAndLimits(
   return normalizeUsageResponse(await getUsageLimitsRest(accessToken, profileArn, accountMachineId, ssoRegion, email, idp))
 }
 
-// GetUserInfo API - 只需要 accessToken 即可调用
+// GetUserInfo retains the selected profile when known; login may omit it.
 interface UserInfoResponse {
   email?: string
   userId?: string
@@ -1286,8 +1286,8 @@ interface UserInfoResponse {
   featureFlags?: string[]
 }
 
-async function getUserInfo(accessToken: string, idp: string = 'BuilderId', accountMachineId?: string, email?: string): Promise<UserInfoResponse> {
-  return kiroApiRequest<UserInfoResponse>('GetUserInfo', { origin: 'KIRO_IDE' }, accessToken, idp, accountMachineId, email)
+async function getUserInfo(accessToken: string, idp: string = 'BuilderId', accountMachineId?: string, email?: string, profileArn?: string): Promise<UserInfoResponse> {
+  return kiroApiRequest<UserInfoResponse>('GetUserInfo', { origin: 'KIRO_IDE', ...(profileArn ? { profileArn } : {}) }, accessToken, idp, accountMachineId, email)
 }
 
 // 定义自定义协议
@@ -1792,7 +1792,7 @@ async function runUnboundProactiveRenewal(accountId: string): Promise<void> {
       creds.clientSecret || '',
       creds.region || 'us-east-1',
       creds.authMethod,
-      account.proxyUrl
+      resolveAccountProxyUrl(accountData, accountId)
     )
   } catch (e) {
     console.warn('[ProactiveRenewal] refreshTokenByMethod threw, stop scheduling:', e)
@@ -3601,7 +3601,7 @@ app.whenReady().then(async () => {
       try {
         // 并行调用 GetUserInfo 和 getUsageAndLimits
         const [userInfoResult, usageResult] = await Promise.all([
-          getUserInfo(accessToken, idp, accountMachineId, account?.email).catch((err: Error) => {
+          getUserInfo(accessToken, idp, accountMachineId, account?.email, account.profileArn || account.credentials?.profileArn).catch((err: Error) => {
             // 封禁错误不能吞掉，必须向上抛出
             if (accountProbeFailure(err).status === 'error') {
               throw err
@@ -3654,7 +3654,7 @@ app.whenReady().then(async () => {
             try {
               // 用新 token 并行调用 GetUserInfo 和 getUsageAndLimits
               const [userInfoResult, usageResult] = await Promise.all([
-                getUserInfo(refreshResult.accessToken, idp, accountMachineId).catch((err: Error) => {
+                getUserInfo(refreshResult.accessToken, idp, accountMachineId, undefined, rotatedCredentials.profileArn || account.profileArn || account.credentials?.profileArn).catch((err: Error) => {
                   if (accountProbeFailure(err).status === 'error') {
                     throw err
                   }
@@ -3726,10 +3726,14 @@ app.whenReady().then(async () => {
     let failed = 0
     const failureCounts = new Map<string, number>()
     const recordFailure = (stage: 'refresh' | 'input' | 'probe' | 'operation', authMethod?: string, result?: AuthRefreshResult): void => {
+      const diagnostic = result ? refreshFailureDiagnostic(result) : undefined
+      // Remaining cooldown changes per caller; it is timing, not a failure category.
+      // Keep retryDeferred so unsent attempts remain distinct from actual refusals.
+      if (diagnostic) delete diagnostic.retryAfterMs
       let key = JSON.stringify({
         stage,
         authMethod: authMethod === 'social' ? 'social' : authMethod === 'IdC' || authMethod === 'idc' ? 'IdC' : 'unknown',
-        ...(result ? refreshFailureDiagnostic(result) : {})
+        ...diagnostic
       })
       // Keep a large batch bounded even if upstream statuses vary unexpectedly.
       if (!failureCounts.has(key) && failureCounts.size >= 32) key = '{"stage":"other"}'
@@ -3995,7 +3999,7 @@ app.whenReady().then(async () => {
                 console.log('[BackgroundRefresh] Usage query failed:', probeFailure.message)
               }
               try {
-                userInfoData = await getUserInfo(newAccessToken, idp, account.machineId)
+                userInfoData = await getUserInfo(newAccessToken, idp, account.machineId, undefined, refreshedSocialProfileArn || existingProfileArn || resolvedBgProfileArn)
                 probeFailure = userInfoFailure(userInfoData?.status) ?? probeFailure
               } catch (apiError) {
                 const failure = accountProbeFailure(apiError)
@@ -4180,12 +4184,7 @@ app.whenReady().then(async () => {
                   userId?: string
                 }
               }>,
-              kiroApiRequest<{
-                email?: string
-                userId?: string
-                status?: string
-                idp?: string
-              }>('GetUserInfo', { origin: 'KIRO_IDE' }, accessToken, idp, undefined, account.email).catch((err: Error) => {
+              getUserInfo(accessToken, idp, undefined, account.email, account.profileArn || account.credentials?.profileArn).catch((err: Error) => {
                 // 封禁错误不能吞掉，需要在后续逻辑中检测
                 if (accountProbeFailure(err).status === 'error') {
                   throw err
@@ -5204,8 +5203,10 @@ app.whenReady().then(async () => {
       const target = { type: selected.type, instanceId: selected.instanceId, label: selected.label, settingsPath: kiroSettingsPath }
       const kiroMcpUserPath = path.join(homeDir, '.kiro', 'settings', 'mcp.json')
       
-      const memoryLocation = kiroMemoryLocation(await inspectKiroSettingsVersion(selected))
-      const settings = readKiroSettingsDocument(fs.existsSync(kiroSettingsPath) ? fs.readFileSync(kiroSettingsPath, 'utf-8') : '', memoryLocation)
+      const version = await inspectKiroSettingsVersion(selected)
+      const memoryLocation = kiroMemoryLocation(version)
+      const reviewerSupported = kiroReviewerSupported(version)
+      const settings = readKiroSettingsDocument(fs.existsSync(kiroSettingsPath) ? fs.readFileSync(kiroSettingsPath, 'utf-8') : '', memoryLocation, reviewerSupported)
       let mcpConfig = { mcpServers: {} }
       let steeringFiles: string[] = []
       
@@ -5219,7 +5220,7 @@ app.whenReady().then(async () => {
       // 读取 Steering 文件列表
       if (target.type === 'default') steeringFiles = createSteeringFiles(homeDir).list()
       
-      return { settings, memoryLocation, mcpConfig, steeringFiles, target: { ...target, settingsPath: kiroSettingsPath } }
+      return { settings, memoryLocation, reviewerSupported, mcpConfig, steeringFiles, target: { ...target, settingsPath: kiroSettingsPath } }
     } catch (error) {
       return { error: kiroSettingsFailure(error) }
     }
@@ -5280,10 +5281,11 @@ app.whenReady().then(async () => {
         resolveInstance: id => kiroInstanceService.resolveSettingsTarget(id)
       })
       const kiroSettingsPath = selected.settingsPath
-      const memoryLocation = settings && Object.hasOwn(settings, 'memory')
-        ? kiroMemoryLocation(await inspectKiroSettingsVersion(selected)) : undefined
+      const version = settings && (Object.hasOwn(settings, 'memory') || Object.hasOwn(settings, 'codeReviewEnabled'))
+        ? await inspectKiroSettingsVersion(selected) : undefined
+      const memoryLocation = settings && Object.hasOwn(settings, 'memory') ? kiroMemoryLocation(version) : undefined
       const content = fs.existsSync(kiroSettingsPath) ? fs.readFileSync(kiroSettingsPath, 'utf-8') : ''
-      const updated = updateKiroSettingsDocument(content, settings, memoryLocation)
+      const updated = updateKiroSettingsDocument(content, settings, memoryLocation, kiroReviewerSupported(version))
       if (updated === content) return { success: true }
       
       // 确保目录存在

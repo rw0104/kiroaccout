@@ -105,3 +105,28 @@ test('unknown models preserve valid server metadata without inventing missing pr
   )
   assert.equal(getModelPricing({ id: 'free-model', rateMultiplier: 0 })?.kind, 'catalog')
 })
+
+test('current enterprise previews show the documented inclusive 272K pricing boundary', () => {
+  for (const [id, name, short, long, source] of [
+    ['gpt-6.2-astra', 'GPT 6.2 Astra', 7.2, 14.4, 'gpt-6-2-astra-for-enterprise'],
+    ['gpt-6-luna', 'GPT 6 Luna', 0.2, 0.4, 'gpt-6-luna-for-enterprise']
+  ] as const) {
+    for (const model of [{ id, rateMultiplier: short }, { id: 'opaque-service-id', name }]) {
+      const pricing = getModelPricing(model)
+      assert.equal(pricing?.kind, 'tiered', id)
+      if (pricing?.kind !== 'tiered') continue
+      assert.deepEqual(pricing.tiers, [
+        { upToTokens: 272000, multiplier: short },
+        { aboveTokens: 272000, multiplier: long }
+      ])
+      assert.equal(pricing.sourceUrl, `https://kiro.dev/changelog/models/${source}/`)
+      assert.equal(pricing.verifiedOn, '2026-12-06')
+    }
+    const changed = getModelPricing({ id, rateMultiplier: short + 0.1 })
+    assert.equal(changed?.kind, 'catalog')
+    if (changed?.kind === 'catalog') assert.equal(changed.documentedRateMismatch, true)
+    assert.equal(getModelPricing({ id: `${id}-custom`, name }), undefined)
+  }
+  assert.equal(getModelPricing({ id: 'gpt-6-astra', name: 'GPT 6.2 Astra' }), undefined)
+  assert.equal(getModelPricing({ id: 'gpt-6.2-luna', name: 'GPT 6 Luna' }), undefined)
+})

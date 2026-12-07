@@ -158,5 +158,66 @@
         }
       ]
     }
+  ],
+  "upstreamContracts": [
+    {
+      "id": "crew-0.14.2-native-model-catalog",
+      "testedVersion": "0.14.2",
+      "upstreamCommit": "1fc2f30f01f18aaec3892dc0b6d1739c06620c9c",
+      "checks": [
+        {
+          "target": "agent_sdk/kas_model_catalog.py",
+          "sha256": "620816b41fb79a7b6fa87d474f9fbc37db5772eefe250c6e63d53ab0a50bd259"
+        },
+        {
+          "target": "agent_sdk/engine_sign_in.py",
+          "sha256": "bc1417e5e66b9218dd5e14fcf11c042558e3763df3a00c96d9dc9b5b3ea4355e"
+        },
+        {
+          "target": "acp/session_handle_model_selection.py",
+          "sha256": "cfd2d26b8786c47ef50d06cc07662555e0fc0807529f07b9fffd3e00edcdf40e"
+        },
+        {
+          "target": "acp/session_handle_updates.py",
+          "sha256": "5d1c1d94393649491242819a37789834fdee8cd4e6ecd2106f034e2d21f52483"
+        },
+        {
+          "target": "acp/session_handle_class.py",
+          "sha256": "2fcdd41313ba98cbdd142303afd7faadf7cc7e10c824bc7856d74c5ade6c1197"
+        },
+        {
+          "target": "acp/kas_engine_features.py",
+          "sha256": "947d354d5455a48c21ba3cd91bc9675cb50bc32cfab999ce85828c568b820848"
+        },
+        {
+          "target": "acp/runtime_session_create.py",
+          "sha256": "7ebf794c9207c8afd96bb2dcb97f2ece83b4bcc469786b41ce227b80fd9ce003"
+        },
+        {
+          "target": "acp/runtime_session_load.py",
+          "sha256": "2c20670269e5cd0ae07975357b363c66e7aab463a1b086a5168dc232856c2a65"
+        },
+        {
+          "target": "dashboard/handlers/models_kas_bundle.py",
+          "sha256": "94b4b769234e843d980ee61462adec5894436428a08b7743b7f24cf21b7cd806"
+        },
+        {
+          "target": "dashboard/handlers/models_cold_probe.py",
+          "sha256": "d3024d2ed469d46cc2cb61f62f041a5abd6561db79c525ad8b17b0e4538476ca"
+        },
+        {
+          "target": "static/dist/assets/main-B9VTm0KG.js",
+          "sha256": "f6012537bc9a1745bcfe1acc290e3b0dff762833ecd82f366641713c46aba367"
+        },
+        {
+          "target": "static/dist/assets/main-B9VTm0KG.js.gz",
+          "sha256": "85e712403077d8d6151177ef99b991f6020d94e4f0d438af2a6b6a7d5300a404"
+        },
+        {
+          "target": "static/dist/assets/main-B9VTm0KG.js.br",
+          "sha256": "0b84c8161b0c3b3a7373507762c371a8604d830ccbc0c74a43734b26e63051be"
+        }
+      ]
+    }
   ]
 }

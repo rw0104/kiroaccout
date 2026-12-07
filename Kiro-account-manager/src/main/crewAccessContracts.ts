@@ -1,5 +1,6 @@
 // Official Windows access-only helper import closures, verified with synthetic vaults.
 // Program-source fingerprints admit unchanged contracts across patch-version updates.
+import { CREW_ACCESS_CONTRACT_0142 } from './crewAccessContract0142'
 const common = [
   "__init__.py",
   "_facade_mirror.py",
@@ -237,6 +238,7 @@ const common = [
 ] as const
 
 export const CREW_ACCESS_CONTRACTS = [
+  CREW_ACCESS_CONTRACT_0142,
   {
     verifiedVersion: "0.12.0",
     coreDigest: "fa6f98f7f3e63c6fe5269a7bdd71c4156ee097c11667376881c6e70214101626",

@@ -14,6 +14,7 @@ export interface KiroSettingsTargetInfo {
 
 export interface KiroSettingsReadResult {
   memoryLocation?: KiroMemoryLocation
+  reviewerSupported?: boolean
   settings?: Record<string, unknown>
   mcpConfig?: { mcpServers: Record<string, unknown> }
   steeringFiles?: string[]
