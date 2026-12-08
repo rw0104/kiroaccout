@@ -7,6 +7,7 @@ import vm from 'node:vm'
 import * as ownership from '../../src/main/kiroInstanceOwnership.ts'
 import { AppUpdateController } from '../../src/main/appUpdater.ts'
 import { acknowledgeUpdateSave } from '../../src/renderer/src/lib/updateClient.ts'
+import { localDataFixture } from './helpers/localDataFixture.mjs'
 
 const ts = createRequire(import.meta.url)('typescript')
 const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8')
@@ -21,7 +22,8 @@ function visit(node) {
 visit(tree)
 assert.ok(saveHandler)
 const compiled = ts.transpileModule(`
-  const { initStore, store, createBackup, mergeInstanceOwnedAccounts, mergeInstanceOwnedAccountsForUpdate, console } = deps;
+  const { initStore, store, createBackup, mergeInstanceOwnedAccounts, mergeInstanceOwnedAccountsForUpdate, console,
+    requireTrustedMainWindow, mainWindow, join, __dirname, is, process, reconcileAccountTrashSnapshot, usageHistory } = deps;
   let updateInstallSave = deps.pending, lastSavedData = null;
   return { save: ${saveHandler}, lastSaved: () => lastSavedData };
 `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
@@ -35,7 +37,9 @@ function fixture(options = {}) {
   const records = [{ schemaVersion: 2, id: 'synthetic-instance', accountId: 'bound', accountBindingState: 'active' }]
   let stored = current, writes = 0
   const pending = options.pending === false ? null : { requestId: 'synthetic-update', senderId: 17 }
+  const local = localDataFixture()
   const host = instantiate({
+    ...local,
     initStore: async () => {}, pending, ...ownership,
     store: { get: key => key === 'kiroInstances' ? records : stored, set: (_key, value) => {
       if (options.diskFailure) throw new Error('SYNTHETIC_PRIVATE_DISK_PATH')
@@ -45,7 +49,7 @@ function fixture(options = {}) {
   })
   const incoming = { accounts: { added: account('added') }, groups: { synthetic: { id: 'synthetic' } }, tags: {} }
   return { ...host, current, incoming, records, get stored() { return stored }, get writes() { return writes },
-    saveSnapshot: (data = incoming, senderId = 17, requestId = 'synthetic-update') => host.save({ sender: { id: senderId } }, data, requestId) }
+    saveSnapshot: (data = incoming, senderId = 17, requestId = 'synthetic-update') => host.save(local.event(senderId), data, requestId) }
 }
 
 test('the real update save preserves protected accounts omitted by a stale window and persists other edits', async () => {
@@ -64,7 +68,7 @@ test('the real update save preserves protected accounts omitted by a stale windo
 test('update preservation cannot be used by normal saves or an unrelated renderer', async () => {
   for (const options of [{ pending: false }, {}]) {
     const h = fixture(options)
-    await assert.rejects(h.saveSnapshot(h.incoming, options.pending === false ? 17 : 99), error => error.code === 'instance-owned')
+    await assert.rejects(h.saveSnapshot(h.incoming, options.pending === false ? 17 : 99), error => options.pending === false ? error.code === 'instance-owned' : /不可信/.test(error.message))
     assert.equal(h.writes, 0)
     assert.equal(h.stored, h.current)
   }

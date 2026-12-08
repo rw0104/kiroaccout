@@ -142,6 +142,8 @@ export interface SecureStore {
   path: string
   get(key: string, defaultValue?: unknown): unknown
   set(key: string, value: unknown): void
+  /** Internal atomic multi-key commit; no renderer may supply arbitrary keys. */
+  setMany(entries: Record<string, unknown>): void
 }
 
 export interface SecureStoreOpenOptions {
@@ -362,12 +364,10 @@ export function openSecureStore(directory: string, secrets: SystemSecretStorage,
       try { fs.unlinkSync(legacy) } catch { throw new SecureStoreError('账户已安全迁移，但旧账户文件无法清理；请检查文件权限后重试。') }
     }
   }
-  return {
-    path: filename,
-    get(name, fallback) { return clone(Object.hasOwn(values, name) ? values[name] : fallback) },
-    set(name, value) {
-      if (!name || ['__proto__', 'constructor', 'prototype'].includes(name)) throw new SecureStoreError('安全存储字段无效。')
-      const next = clone({ ...values, [name]: value })
+  const setMany = (entries: Record<string, unknown>): void => {
+      if (!object(entries) || !Object.keys(entries).length || Object.keys(entries).length > 256 ||
+          Object.keys(entries).some(name => !name || ['__proto__', 'constructor', 'prototype'].includes(name))) throw new SecureStoreError('安全存储字段无效。')
+      const next = clone({ ...values, ...entries })
       const encrypted = encode(next, key)
       // Authentication is checked before replacing a known-good generation.
       const previous = fs.readFileSync(filename, 'utf8')
@@ -375,6 +375,11 @@ export function openSecureStore(directory: string, secrets: SystemSecretStorage,
       writeEncryptedFile(backup, previous)
       writeEncryptedFile(filename, encrypted)
       values = next
-    }
+  }
+  return {
+    path: filename,
+    get(name, fallback) { return clone(Object.hasOwn(values, name) ? values[name] : fallback) },
+    set(name, value) { setMany({ [name]: value }) },
+    setMany
   }
 }

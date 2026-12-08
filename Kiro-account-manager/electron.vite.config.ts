@@ -8,7 +8,13 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()]
   },
   preload: {
-    plugins: [externalizeDepsPlugin()]
+    plugins: [externalizeDepsPlugin()],
+    build: {
+      rollupOptions: {
+        input: { index: resolve('src/preload/index.ts'), portalToolbar: resolve('src/preload/portalToolbar.ts') },
+        output: { entryFileNames: '[name].js' }
+      }
+    }
   },
   renderer: {
     resolve: {

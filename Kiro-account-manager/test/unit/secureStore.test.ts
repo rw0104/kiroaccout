@@ -29,6 +29,25 @@ function legacyBytes(value: unknown): Buffer {
   return Buffer.concat([iv, Buffer.from(':'), cipher.update(JSON.stringify(value)), cipher.final()])
 }
 
+test('atomic multi-key recovery commits one encrypted generation and failed validation preserves every old key', t => {
+  const directory = fixture(t), secrets = secretStorage()
+  const store = openSecureStore(directory, secrets, 'win32')
+  store.setMany({ accountData: { accounts: { old: { email: 'synthetic@example.invalid' } } }, proxyConfig: { apiKey: 'SYNTHETIC_OLD_KEY' }, preserved: true })
+  const previous = fs.readFileSync(store.path, 'utf8')
+  const circular: Record<string, unknown> = {}; circular.self = circular
+  assert.throws(() => store.setMany({ accountData: { accounts: {} }, proxyConfig: circular }))
+  assert.equal(fs.readFileSync(store.path, 'utf8'), previous)
+  assert.equal((store.get('proxyConfig') as { apiKey: string }).apiKey, 'SYNTHETIC_OLD_KEY')
+  store.setMany({ accountData: { accounts: { recovered: { email: 'restored@example.invalid' } } }, proxyConfig: { apiKey: 'SYNTHETIC_NEW_KEY' } })
+  assert.equal(fs.readFileSync(path.join(directory, 'kiro-accounts.secure.backup'), 'utf8'), previous)
+  const reopened = openSecureStore(directory, secrets, 'win32')
+  assert.deepEqual(reopened.get('accountData'), { accounts: { recovered: { email: 'restored@example.invalid' } } })
+  assert.deepEqual(reopened.get('proxyConfig'), { apiKey: 'SYNTHETIC_NEW_KEY' })
+  assert.equal(reopened.get('preserved'), true)
+  assert.doesNotMatch(fs.readFileSync(store.path, 'utf8'), /SYNTHETIC_NEW_KEY|restored@example.invalid/)
+  assert.throws(() => store.setMany(JSON.parse('{"__proto__":{"bad":true}}')))
+})
+
 test('legacy credentials and all unknown settings migrate once, encrypted with an OS protected random key', t => {
   const dir = fixture(t), secrets = secretStorage()
   fs.writeFileSync(path.join(dir, 'kiro-accounts.json'), legacyBytes(values))

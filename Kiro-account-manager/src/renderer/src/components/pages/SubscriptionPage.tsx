@@ -1105,7 +1105,7 @@ export function SubscriptionPage() {
                           <span className="w-40 flex justify-center gap-1">
                             <button
                               onClick={async () => {
-                                // 复用 fetchSubscriptionToken 获取门户链接，在浏览器无痕中打开
+                                // 复用 fetchSubscriptionToken 获取门户链接，在内置私密窗口中打开
                                 const r = await window.api.accountGetSubscriptionUrl(
                                   acc.credentials.accessToken,
                                   undefined,
@@ -1842,7 +1842,7 @@ function ManageSubscriptionsTab({ getAllSubscribed, updateAccount, concurrency, 
     if (targets.length === 0) return
     if (!confirm(isEn
       ? `Open ${targets.length} subscription portal pages? (in browser incognito mode)`
-      : `打开 ${targets.length} 个订阅门户页面？（浏览器无痕模式）`
+      : `打开 ${targets.length} 个订阅门户页面？（内置私密窗口）`
     )) return
 
     setIsBatchOpening(true)

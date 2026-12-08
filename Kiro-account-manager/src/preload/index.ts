@@ -1,6 +1,19 @@
 import type { BackgroundAccountResult, AccountCredentialsUpdate } from '../shared/accountCheckResult'
 import type { AccountModelInfo } from '../shared/modelCatalog'
 import type { ClientSwitchApi } from '../shared/clientSwitch'
+import type { AccountTrashApi } from '../shared/accountTrash'
+import type { OfficialKeysApi } from '../shared/officialApiKeys'
+import type { ClientIntegrationApi, ProxyClientTarget, ProxyClientModel, ProxyClientConfigResult } from '../shared/clientIntegration'
+import type { OutboundQuery } from '../shared/outboundAudit'
+import type { KiroDeviceSnapshot } from '../shared/kiroDeviceIds'
+import type { KeyGatewayApi } from '../shared/keyGateway'
+import type { PortalBrowserApi } from '../shared/accountPortal'
+import type { BackupPlan } from '../shared/backupPlan'
+import type { AccountUsageHistoryQuery } from '../shared/accountUsageHistory'
+import type { ScheduledBackupRestoreRequest } from '../shared/scheduledBackupRestore'
+import type { LivenessRequest, LivenessSource, LivenessUpdate } from '../shared/accountLiveness'
+import type { LocalEndpointTestRequest } from '../shared/localEndpointTester'
+import type { RefreshTaskQuery, RefreshTaskSummary, RefreshTaskTrigger, RefreshThrottle } from '../shared/refreshTasks'
 import type { ClientModelRepairApi } from '../shared/clientModelRepair'
 import type { ModelPreferencesResult, ModelPreferencesWrite } from '../shared/modelPreferences'
 import type { LogPage } from '../shared/logHistory'
@@ -21,6 +34,110 @@ import { electronAPI } from '@electron-toolkit/preload'
 
 // Custom APIs for renderer
 const api = {
+  onShowOfficialKeyResults: (callback: () => void): (() => void) => {
+    const listener = (): void => callback()
+    ipcRenderer.on('show-official-key-results', listener)
+    return () => { ipcRenderer.removeListener('show-official-key-results', listener) }
+  },
+  previewScheduledBackup: () => ipcRenderer.invoke('scheduled-backup:preview'),
+  restoreScheduledBackup: (request: ScheduledBackupRestoreRequest) => ipcRenderer.invoke('scheduled-backup:restore', request),
+  forgetScheduledBackup: (ticket: string) => ipcRenderer.invoke('scheduled-backup:forget', ticket),
+  accountPortal: {
+    openAccount: id => ipcRenderer.invoke('account-portal:open-account', id),
+    openUrl: url => ipcRenderer.invoke('account-portal:open-url', url),
+    getSettings: () => ipcRenderer.invoke('account-portal:get-settings'),
+    updateSettings: settings => ipcRenderer.invoke('account-portal:update-settings', settings),
+    capabilities: () => ipcRenderer.invoke('account-portal:capabilities')
+  } satisfies PortalBrowserApi,
+  getNetworkExitInfo: () => ipcRenderer.invoke('network-exit-info'),
+  keyGateway: {
+    status: () => ipcRenderer.invoke('key-gateway:status'),
+    start: input => ipcRenderer.invoke('key-gateway:start', input),
+    stop: () => ipcRenderer.invoke('key-gateway:stop'),
+    selectKey: id => ipcRenderer.invoke('key-gateway:select-key', id),
+    statistics: query => ipcRenderer.invoke('key-gateway:statistics', query),
+    clearStatistics: () => ipcRenderer.invoke('key-gateway:clear-statistics')
+  } satisfies KeyGatewayApi,
+  inspectKiroDeviceIds: () => ipcRenderer.invoke('kiro-device-ids:inspect'),
+  resetKiroDeviceIds: () => ipcRenderer.invoke('kiro-device-ids:reset'),
+  restoreKiroDeviceIds: () => ipcRenderer.invoke('kiro-device-ids:restore'),
+  openKiroDeviceLocation: (field: keyof KiroDeviceSnapshot) => ipcRenderer.invoke('kiro-device-ids:open', field),
+  localEndpointInfo: () => ipcRenderer.invoke('local-endpoint:info'),
+  testLocalEndpoint: (request: LocalEndpointTestRequest) => ipcRenderer.invoke('local-endpoint:test', request),
+  cancelLocalEndpointTest: (sessionId: string) => ipcRenderer.invoke('local-endpoint:cancel', sessionId),
+  clientIntegration: {
+    models: () => ipcRenderer.invoke('client-integration:models'),
+    detect: () => ipcRenderer.invoke('client-integration:detect'),
+    restore: target => ipcRenderer.invoke('client-integration:restore', target),
+    launch: target => ipcRenderer.invoke('client-integration:launch', target),
+    selectExecutable: target => ipcRenderer.invoke('client-integration:select-executable', target)
+  } satisfies ClientIntegrationApi,
+  livenessModels: (source: LivenessSource) => ipcRenderer.invoke('liveness:models', source),
+  startLiveness: (request: LivenessRequest) => ipcRenderer.invoke('liveness:start', request),
+  cancelLiveness: (sessionId: string) => ipcRenderer.invoke('liveness:cancel', sessionId),
+  onLivenessUpdate: (callback: (update: LivenessUpdate) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, update: LivenessUpdate): void => callback(update)
+    ipcRenderer.on('liveness:update', handler)
+    return () => ipcRenderer.removeListener('liveness:update', handler)
+  },
+  getOutboundAudit: (query?: OutboundQuery) => ipcRenderer.invoke('outbound-audit:get', query),
+  clearOutboundAudit: () => ipcRenderer.invoke('outbound-audit:clear'),
+  exportOutboundAudit: (query?: OutboundQuery) => ipcRenderer.invoke('outbound-audit:export', query),
+  officialKeys: {
+    creationState: () => ipcRenderer.invoke('official-keys:creation-state'),
+    pendingCreations: () => ipcRenderer.invoke('official-keys:pending-creations'),
+    acknowledgeCreations: ids => ipcRenderer.invoke('official-keys:acknowledge-creations', ids),
+    history: query => ipcRenderer.invoke('official-keys:history', query),
+    clearHistory: id => ipcRenderer.invoke('official-keys:clear-history', id),
+    refreshState: () => ipcRenderer.invoke('official-keys:refresh-state'),
+    configureRefresh: settings => ipcRenderer.invoke('official-keys:configure-refresh', settings),
+    refreshMany: ids => ipcRenderer.invoke('official-keys:refresh-many', ids),
+    list: () => ipcRenderer.invoke('official-keys:list'),
+    import: (text, region) => ipcRenderer.invoke('official-keys:import', text, region),
+    update: (id, patch) => ipcRenderer.invoke('official-keys:update', id, patch),
+    remove: ids => ipcRenderer.invoke('official-keys:remove', ids),
+    reveal: id => ipcRenderer.invoke('official-keys:reveal', id),
+    export: (ids, region) => ipcRenderer.invoke('official-keys:export', ids, region),
+    refresh: id => ipcRenderer.invoke('official-keys:refresh', id),
+    models: id => ipcRenderer.invoke('official-keys:models', id),
+    test: (id, model) => ipcRenderer.invoke('official-keys:test', id, model),
+    groupSave: group => ipcRenderer.invoke('official-keys:group-save', group),
+    groupRemove: id => ipcRenderer.invoke('official-keys:group-remove', id),
+    groupReorder: ids => ipcRenderer.invoke('official-keys:group-reorder', ids),
+    remoteList: id => ipcRenderer.invoke('official-keys:remote-list', id),
+    remoteCreate: (id, label) => ipcRenderer.invoke('official-keys:remote-create', id, label),
+    remoteDelete: (id, keyId) => ipcRenderer.invoke('official-keys:remote-delete', id, keyId),
+    batchCreate: (ids, label) => ipcRenderer.invoke('official-keys:batch-create', ids, label),
+    batchGet: id => ipcRenderer.invoke('official-keys:batch-get', id),
+    batchCancel: id => ipcRenderer.invoke('official-keys:batch-cancel', id),
+    batchRetry: id => ipcRenderer.invoke('official-keys:batch-retry', id),
+    batchForget: id => ipcRenderer.invoke('official-keys:batch-forget', id)
+  } satisfies OfficialKeysApi,
+  listRefreshTasks: (query?: RefreshTaskQuery) => ipcRenderer.invoke('refresh-tasks:list', query),
+  getRefreshTask: (id: string) => ipcRenderer.invoke('refresh-tasks:get', id),
+  stopRefreshTask: (id: string) => ipcRenderer.invoke('refresh-tasks:stop', id),
+  clearRefreshTaskHistory: () => ipcRenderer.invoke('refresh-tasks:clear'),
+  exportRefreshTask: (id: string) => ipcRenderer.invoke('refresh-tasks:export', id),
+  getRefreshThrottle: () => ipcRenderer.invoke('refresh-tasks:get-throttle'),
+  setRefreshThrottle: (value: RefreshThrottle) => ipcRenderer.invoke('refresh-tasks:set-throttle', value),
+  onRefreshTaskChanged: (callback: (task: RefreshTaskSummary) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, task: RefreshTaskSummary): void => callback(task)
+    ipcRenderer.on('refresh-task-changed', handler)
+    return () => ipcRenderer.removeListener('refresh-task-changed', handler)
+  },
+  getBackupPlan: () => ipcRenderer.invoke('backup-plan:get'),
+  setBackupPlan: (plan: BackupPlan) => ipcRenderer.invoke('backup-plan:set', plan),
+  runScheduledBackup: () => ipcRenderer.invoke('backup-plan:run'),
+  openScheduledBackupDirectory: () => ipcRenderer.invoke('backup-plan:open'),
+  accountTrash: {
+    list: () => ipcRenderer.invoke('account-trash:list'),
+    move: ids => ipcRenderer.invoke('account-trash:move', ids),
+    restore: ids => ipcRenderer.invoke('account-trash:restore', ids),
+    purge: ids => ipcRenderer.invoke('account-trash:purge', ids)
+  } satisfies AccountTrashApi,
+  getAccountUsageHistory: (query: AccountUsageHistoryQuery) => ipcRenderer.invoke('account-usage-history:get', query),
+  clearAccountUsageHistory: (accountId: string) => ipcRenderer.invoke('account-usage-history:clear', accountId),
+  exportAccountUsageHistory: (query: AccountUsageHistoryQuery) => ipcRenderer.invoke('account-usage-history:export', query),
   clientSwitch: {
     inspect: (accountId, target) => ipcRenderer.invoke('client-switch:inspect', accountId, target),
     execute: request => ipcRenderer.invoke('client-switch:execute', request),
@@ -97,8 +214,8 @@ const api = {
       accessToken?: string
       provider?: string
     }
-  }>, concurrency?: number, syncInfo?: boolean): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
-    return ipcRenderer.invoke('background-batch-refresh', accounts, concurrency, syncInfo)
+  }>, concurrency?: number, syncInfo?: boolean, trigger?: RefreshTaskTrigger): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
+    return ipcRenderer.invoke('background-batch-refresh', accounts, concurrency, syncInfo, trigger)
   },
 
   // 监听后台刷新进度
@@ -140,8 +257,8 @@ const api = {
       provider?: string
     }
     idp?: string
-  }>, concurrency?: number): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
-    return ipcRenderer.invoke('background-batch-check', accounts, concurrency)
+  }>, concurrency?: number, trigger?: RefreshTaskTrigger): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
+    return ipcRenderer.invoke('background-batch-check', accounts, concurrency, trigger)
   },
 
   // 监听后台检查进度
@@ -237,9 +354,11 @@ const api = {
   exportToFile: (data: string, filename: string): Promise<boolean> => {
     return ipcRenderer.invoke('export-to-file', data, filename)
   },
+  exportBinaryFile: (data: Uint8Array, filename: string): Promise<boolean> => ipcRenderer.invoke('export-binary-file', data, filename),
+  importFromFiles: (): Promise<Array<{ name: string; content?: string; format: string; error?: string }> | null> => ipcRenderer.invoke('import-from-files'),
 
   // 文件操作 - 从文件导入
-  importFromFile: (): Promise<string | null> => {
+  importFromFile: (): Promise<{ content: string; format: string } | null> => {
     return ipcRenderer.invoke('import-from-file')
   },
 
@@ -435,6 +554,7 @@ const api = {
   checkForUpdates: (): Promise<{ hasUpdate: boolean; version?: string; error?: string; state: AppUpdateState }> => ipcRenderer.invoke('check-for-updates'),
   checkForUpdatesManual: (): Promise<{ hasUpdate: boolean; currentVersion: string; latestVersion?: string; error?: string; state: AppUpdateState }> => ipcRenderer.invoke('check-for-updates-manual'),
   downloadUpdate: (): Promise<UpdateActionResult> => ipcRenderer.invoke('download-update'),
+  cancelDownloadUpdate: (): Promise<UpdateActionResult> => ipcRenderer.invoke('cancel-download-update'),
   installUpdate: (): Promise<UpdateActionResult> => ipcRenderer.invoke('install-update'),
   showAppUpdateDialog: (): void => ipcRenderer.send('show-app-update-dialog'),
   confirmAppUpdateSave: (requestId: string, success: boolean): void => ipcRenderer.send('confirm-app-update-save', { requestId, success }),
@@ -675,7 +795,7 @@ const api = {
     return ipcRenderer.invoke('proxy-get-models')
   },
 
-  proxyConfigureClients: (input: { clients: Array<'claudeCode' | 'opencode' | 'codex' | 'gemini' | 'hermes' | 'openclaw'>; modelId: string; modelName?: string; models?: Array<{ id: string; name?: string; inputTypes?: string[]; maxInputTokens?: number | null; maxOutputTokens?: number | null }> }): Promise<{ success: boolean; error?: string; proxyOrigin: string; openaiBaseUrl: string; results: Array<{ client: 'claudeCode' | 'opencode' | 'codex' | 'gemini' | 'hermes' | 'openclaw'; success: boolean; paths: string[]; backupPaths: string[]; error?: string }> }> => {
+  proxyConfigureClients: (input: { clients: ProxyClientTarget[]; modelId: string; modelName?: string; models?: ProxyClientModel[] }): Promise<{ success: boolean; error?: string; proxyOrigin: string; openaiBaseUrl: string; results: ProxyClientConfigResult[] }> => {
     return ipcRenderer.invoke('proxy-configure-clients', input)
   },
 

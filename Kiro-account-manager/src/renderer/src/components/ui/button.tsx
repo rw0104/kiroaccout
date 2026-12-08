@@ -47,6 +47,8 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant, size, ...props }, ref) => {
     return (
       <button
+        data-app-control="button"
+        data-control-kind={size === 'icon' ? 'icon' : undefined}
         className={cn(buttonVariants({ variant, size, className }))}
         ref={ref}
         {...props}

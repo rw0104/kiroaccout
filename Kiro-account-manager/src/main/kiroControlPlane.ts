@@ -112,13 +112,14 @@ export function buildControlPlaneRequest(identity: ControlPlaneIdentity, operati
   if (!['GetUsageLimits', 'ListAvailableModels', 'GetUserPreference', 'SetUserPreference'].includes(operation)) throw new ControlPlaneError('unsupported_operation')
   if (!safeText(identity.accessToken) || identity.accessToken.length > 131072) throw new ControlPlaneError('invalid_access_token')
   if (identity.region !== undefined && !/^[a-z]{2}(?:-[a-z]+){1,3}-\d+$/.test(identity.region)) throw new ControlPlaneError('invalid_region')
-  const external = identity.authMethod === 'external_idp' || identity.provider === 'ExternalIdp'
-  const resolved = external ? undefined : resolveIdentity(identity)
+  const apiKey = identity.authMethod === 'api_key'
+  const external = !apiKey && (identity.authMethod === 'external_idp' || identity.provider === 'ExternalIdp')
+  const resolved = external || apiKey ? undefined : resolveIdentity(identity)
   if ((external && identity.authMethod && identity.authMethod !== 'external_idp') || (resolved && !resolved.ok)) throw new ControlPlaneError('invalid_identity')
   // The SDK field is optional, but the service validates the resolved profile.
   // Official personal identities fill their public default before calling CPS.
-  const profileArn = identity.profileArn || defaultKiroProfile(resolved?.ok ? resolved.provider : identity.provider ?? '')
-  if (!profileArn) throw new ControlPlaneError('missing_profile')
+  const profileArn = apiKey ? undefined : identity.profileArn || defaultKiroProfile(resolved?.ok ? resolved.provider : identity.provider ?? '')
+  if (!profileArn && !apiKey) throw new ControlPlaneError('missing_profile')
   let region = identity.region || 'us-east-1'
   if (profileArn) {
     const match = /^arn:(?:aws|aws-us-gov|aws-cn):(?:kiro|codewhisperer|q):([a-z0-9-]+):\d{12}:profile\/[A-Za-z0-9_-]+$/.exec(profileArn)
@@ -133,7 +134,9 @@ export function buildControlPlaneRequest(identity: ControlPlaneIdentity, operati
     'User-Agent': 'kiroaccout',
     'amz-sdk-request': 'attempt=1; max=1'
   }
-  if (external) {
+  if (apiKey) {
+    headers.TokenType = 'API_KEY'
+  } else if (external) {
     headers.TokenType = 'EXTERNAL_IDP'
   } else {
     if (resolved?.ok && resolved.authMethod === 'IdC') headers.TokenType = 'SSO_OIDC'
@@ -144,7 +147,7 @@ export function buildControlPlaneRequest(identity: ControlPlaneIdentity, operati
   // out of this command. Keep the wire limited to the fields observed in the
   // current AWS JSON request; the legacy CBOR route owns its own input shape.
   const body: Record<string, unknown> = operation === 'GetUserPreference' || operation === 'SetUserPreference'
-    ? { profileArn } : { origin: 'AI_EDITOR', profileArn }
+    ? (profileArn ? { profileArn } : {}) : { origin: 'AI_EDITOR', ...(profileArn ? { profileArn } : {}) }
   // IDE 1.4.121 reads only fallback preferences and writes one target or an empty list to clear it.
   if (operation === 'GetUserPreference') body.filter = ['MODEL_FALLBACKS']
   if (operation === 'SetUserPreference') {

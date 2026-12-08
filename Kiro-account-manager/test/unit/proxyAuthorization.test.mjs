@@ -6,26 +6,29 @@ import { EventEmitter } from 'node:events'
 import crypto from 'node:crypto'
 import vm from 'node:vm'
 import { RequestAdmission, RequestAdmissionError, requiresRequestAdmission } from '../../src/main/proxy/requestAdmission.ts'
+import { sourceAllowsAccount, syncOfficialKeyPool } from '../../src/main/proxy/officialKeyPool.ts'
+import { retainProxyUsage, boundGlobalProxyHistory } from '../../src/shared/proxyUsageHistory.ts'
+import { KiroRuntimeError } from '../../src/main/proxy/kiroRuntime.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const poolContext = vm.createContext({ exports: {}, console: { log() {}, warn() {} } })
 vm.runInContext(ts.transpileModule(readFileSync(new URL('../../src/main/proxy/accountPool.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, poolContext)
-const { AccountPool, upstreamHttpStatus, isCredentialRejection } = poolContext.exports
+const { AccountPool, upstreamHttpStatus, isCredentialRejection, classifyError } = poolContext.exports
 const source = ts.createSourceFile('server.ts', readFileSync(new URL('../../src/main/proxy/proxyServer.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
 const declaration = source.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'ProxyServer')
 const names = ['handleRequest', 'handleAdminApi', 'validateApiKey', 'safeStringEq', 'getAllowedAccountIds',
   'isAccountAllowed', 'getScopedNextAccount', 'getAvailableAccount', 'callWithRetry', 'getAvailableModels',
   'handleModels', 'handleGeminiModels', 'handleGeminiRequest', 'handleOpenAIChat', 'handleOpenAIResponses',
   'handleClaudeMessages', 'recordApiKeyUsage', 'getAbortError', 'throwIfAborted', 'isAbortError', 'isResponseClosed',
-  'throwIfResponseClosed', 'abortable', 'extractSessionHint', 'pickAccountWithAffinity', 'rememberAffinity', 'isAnthropicPath']
+  'throwIfResponseClosed', 'abortable', 'extractSessionHint', 'pickAccountWithAffinity', 'rememberAffinity', 'isAnthropicPath', 'synchronizeOfficialKeys', 'multipleUpstreamsEnabled', 'recordPartialRuntimeUsage', 'partialUsageRecorded', 'handleApiError']
 const members = declaration.members.filter(node => names.includes(node.name?.getText(source))).map(node => node.getText(source)).join('\n')
 const compiled = ts.transpileModule(`class Subject { ${members} }; globalThis.Subject=Subject`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
 
 function harness(config = {}, options = {}) {
   const calls = [], catalogCalls = [], persisted = [], responseEvents = [], creditsEvents = [], tokenEvents = []
   const usage = { inputTokens: 11, outputTokens: 7, credits: 15 }
-  const context = vm.createContext({ Buffer, crypto, AbortController, upstreamHttpStatus, isCredentialRejection, console: { log() {}, warn() {}, error() {} },
-    setTimeout, clearTimeout, RequestAdmissionError, requiresRequestAdmission,
+  const context = vm.createContext({ Buffer, crypto, AbortController, upstreamHttpStatus, isCredentialRejection, classifyError, KiroRuntimeError, ModelRequestError: class extends Error {}, console: { log() {}, warn() {}, error() {} },
+    setTimeout, clearTimeout, RequestAdmissionError, requiresRequestAdmission, sourceAllowsAccount, syncOfficialKeyPool, retainProxyUsage, boundGlobalProxyHistory,
     proxyLogger: { debug() {}, info() {}, warn() {} }, ErrorType: { RECOVERABLE: 'recoverable' },
     BodyTooLargeError: class extends Error {}, ProxyServer: { extractSessionHint: () => undefined },
     ToolNameRegistry: class {}, openaiToKiro: request => request, claudeToKiro: request => request,
@@ -88,6 +91,29 @@ function harness(config = {}, options = {}) {
   }
   return { server, key, calls, catalogCalls, persisted, responseEvents, creditsEvents, tokenEvents, request }
 }
+
+test('official Key source is admitted through actual HTTP and model handlers without falling back to OAuth', async () => {
+  const h = harness({ upstreamSource: 'apiKey', apiKeyAccountBindings: {}, officialKeySelectionMode: 'groups', officialKeyGroupIds: ['official-group'] })
+  h.server.officialKeyProvider = () => [{ kind: 'apiKey', id: 'official-1', key: 'ksk_SYNTHETIC_KEY_FOR_ROUTING', region: 'us-east-1', groupId: 'official-group' }]
+  const result = await h.request('/v1/chat/completions', { model: 'synthetic-model', messages: [{ role: 'user', content: 'synthetic' }] })
+  assert.equal(result.status, 200)
+  assert.deepEqual(h.calls, ['official-key:official-1'])
+  const catalog = await h.request('/v1/models', {}, { method: 'GET' })
+  assert.equal(catalog.status, 200); assert.deepEqual(h.catalogCalls, ['official-key:official-1'])
+  h.server.config.officialKeyGroupIds = ['missing-group']
+  assert.equal(await h.server.getAvailableAccount(), null, 'an empty selected Key range must not use OAuth accounts already in the pool')
+  h.server.config.officialKeyGroupIds = ['official-group']; h.server.officialKeyProvider = () => []
+  assert.equal(await h.server.getAvailableAccount(), null, 'deleted keys disappear before admission')
+})
+test('pruning detailed proxy usage cannot reset lifetime credits or bypass a Key quota', async () => {
+  const h = harness({ apiKeyUsageHistoryLimit: 100, apiKeyUsageRetentionDays: 1 })
+  h.key.usage.totalCredits = 99
+  h.key.usageHistory = Array.from({ length: 150 }, (_, index) => ({ timestamp: Date.now() - 2 * 86400000 - index, model: 'synthetic', inputTokens: 1, outputTokens: 1, credits: 1, path: '/v1/messages' }))
+  h.server.recordApiKeyUsage('key-a', 2, 3, 4, 'synthetic', '/v1/messages')
+  assert.equal(h.key.usage.totalCredits, 101); assert.equal(h.key.usageHistory.length, 1)
+  const response = await h.request('/v1/chat/completions', { model: 'synthetic', messages: [{ role: 'user', content: 'synthetic' }] })
+  assert.equal(response.status, 429); assert.equal(h.calls.length, 0)
+})
 
 const inferenceRoutes = [
   ['/v1/chat/completions', { model: 'synthetic-model', messages: [{ role: 'user', content: 'Hello' }] }],
@@ -268,4 +294,34 @@ test('large forbidden pools stop after a bounded scoped scan and cancellation pr
   const controller = new AbortController(); controller.abort(new Error('Synthetic cancellation'))
   await assert.rejects(h.server.getAvailableAccount(controller.signal, undefined, 'key-a'))
   assert.ok(selections <= 2)
+})
+
+
+test('failed hosted consumption through each actual nonstream HTTP handler is charged once and never replayed', async () => {
+  for (const [path, body] of [
+    ['/v1/chat/completions', { model: 'synthetic-model', messages: [{ role: 'user', content: 'test' }] }],
+    ['/v1/responses', { model: 'synthetic-model', input: 'test' }],
+    ['/v1/messages', { model: 'synthetic-model', messages: [{ role: 'user', content: 'test' }], max_tokens: 32 }],
+    ['/v1beta/models/synthetic-model:generateContent', { contents: [{ role: 'user', parts: [{ text: 'test' }] }] }]
+  ]) {
+    const error = new KiroRuntimeError('http_error', 'Synthetic follow-up failure', { upstreamStatus: 429,
+      partialUsage: { inputTokens: 10, outputTokens: 5, credits: 3 } })
+    const h = harness({}, { inference: async () => { throw error } })
+    h.server.handleApiError = Object.getPrototypeOf(h.server).handleApiError
+    await h.request(path, body)
+    assert.equal(h.calls.length, 1, path)
+    assert.equal(h.key.usage.totalCredits, 3, path)
+    assert.equal(h.key.usage.totalRequests, 1, path)
+    assert.equal(h.server.stats.totalTokens, 15, path)
+  }
+})
+
+test('actual Gemini streaming error callback charges completed hosted rounds before ending the stream', async () => {
+  const h = harness({}, { stream: async ({ onError }) => onError(new KiroRuntimeError('http_error', 'Synthetic error', {
+    partialUsage: { inputTokens: 10, outputTokens: 5, credits: 3 }, upstreamStatus: 429
+  })) })
+  await h.request('/v1beta/models/synthetic-model:streamGenerateContent', { contents: [{ role: 'user', parts: [{ text: 'test' }] }] })
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.key.usage.totalCredits, 3)
+  assert.equal(h.key.usage.totalRequests, 1)
 })

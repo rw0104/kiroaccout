@@ -3,16 +3,17 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
+import { KiroRuntimeError } from '../../src/main/proxy/kiroRuntime.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const quiet = { log() {}, warn() {}, error() {} }
 const compile = source => ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
 const source = ts.createSourceFile('server.ts', readFileSync(new URL('../../src/main/proxy/proxyServer.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
 const declaration = source.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'ProxyServer')
-const members = declaration.members.filter(node => ['handleApiError', 'callWithRetry', 'isAccountAllowed', 'getAllowedAccountIds'].includes(node.name?.getText(source))).map(node => node.getText(source)).join('\n')
+const members = declaration.members.filter(node => ['handleApiError', 'callWithRetry', 'isAccountAllowed', 'getAllowedAccountIds', 'recordPartialRuntimeUsage', 'partialUsageRecorded'].includes(node.name?.getText(source))).map(node => node.getText(source)).join('\n')
 
 function harness() {
-  const context = vm.createContext({ console: quiet, exports: {}, ModelRequestError: class extends Error {} })
+  const context = vm.createContext({ console: quiet, exports: {}, KiroRuntimeError, ModelRequestError: class extends Error {} })
   vm.runInContext(compile(readFileSync(new URL('../../src/main/proxy/accountPool.ts', import.meta.url), 'utf8')), context)
   Object.assign(context, context.exports)
   vm.runInContext(compile(`class Subject { ${members} }; globalThis.Subject=Subject`), context)

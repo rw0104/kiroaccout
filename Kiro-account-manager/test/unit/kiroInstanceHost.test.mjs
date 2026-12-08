@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { InstanceAccountOwnership, InstanceOwnershipError } from '../../src/main/kiroInstanceOwnership.ts'
+import { createAccountTrashGuard } from '../../src/main/accountTrashService.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8')
@@ -23,7 +24,7 @@ function visit(node) {
 visit(tree)
 assert.ok(configWriter && guardedHandler, 'test must exercise the actual main-process hooks')
 const compiled = ts.transpileModule(`
-  const { initStore, store, proxyServer, instanceAccountOwnership, suspendedInstancePoolAccounts, ipcMain, InstanceOwnershipError } = deps;
+  const { initStore, store, proxyServer, instanceAccountOwnership, suspendedInstancePoolAccounts, ipcMain, InstanceOwnershipError, assertManagedAccountNotTrashed } = deps;
   ${guardedHandler}
   const writeConfig = ${configWriter};
   return { writeConfig, registerUnboundAccountHandler };
@@ -44,6 +45,7 @@ function fixture({ pooled = true } = {}) {
   const poolEvents = [], storageWrites = [], handlers = new Map(), suspended = new Map()
   const guard = new InstanceAccountOwnership({ records: () => state.kiroInstances, accounts: () => state.accountData.accounts })
   const hooks = instantiate({
+    assertManagedAccountNotTrashed: input => createAccountTrashGuard(state.accountData).assert(input),
     initStore: async () => {},
     store: { get: key => state[key], set: (key, value) => { storageWrites.push(key); state[key] = value } },
     proxyServer: { getAccountPool: () => ({

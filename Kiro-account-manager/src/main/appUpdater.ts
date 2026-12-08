@@ -15,9 +15,11 @@ export interface AppUpdateState {
   errorStage?: AppUpdateStage
   checkedAt?: number
   installRequiresRestart?: boolean
+  canCancelDownload?: boolean
+  integrity?: { algorithm: 'SHA-256'; expected: string; actual: string }
 }
 export interface UpdateActionResult { success: boolean; state: AppUpdateState; error?: string }
-export type UpdatePreparationErrorCode = 'save-rejected' | 'save-timeout' | 'window-unavailable' | 'save-pending'
+export type UpdatePreparationErrorCode = 'save-rejected' | 'save-timeout' | 'window-unavailable' | 'save-pending' | 'user-cancelled' | 'shutdown-pending'
 export class UpdatePreparationError extends Error {
   readonly code: UpdatePreparationErrorCode
 
@@ -31,6 +33,8 @@ export class UpdatePreparationError extends Error {
 function preparationErrorMessage(error: unknown): string {
   if (error instanceof UpdatePreparationError) {
     switch (error.code) {
+      case 'user-cancelled': return '已取消更新准备，请先保存官方Key创建结果。应用继续运行。'
+      case 'shutdown-pending': return '另一项退出或更新准备正在进行，请等待完成后重试。'
       case 'save-rejected': return '更新前账户保存未完成，请检查多开绑定或存储状态后重试；应用不会自动退出'
       case 'save-timeout': return '更新前未收到保存确认，请稍后重试；应用不会自动退出'
       case 'window-unavailable': return '更新前保存窗口不可用，请重新打开主窗口后重试；应用不会自动退出'
@@ -50,6 +54,7 @@ export interface UpdateEngine {
   removeListener(event: string, handler: (...args: unknown[]) => void): unknown
   checkForUpdates(): Promise<{ updateInfo?: unknown } | null>
   downloadUpdate(): Promise<unknown>
+  cancelDownload?(): void
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void
 }
 interface UpdaterDependencies {
@@ -82,6 +87,7 @@ export class AppUpdateController {
   private downloadTask: Promise<UpdateActionResult> | null = null
   private installTask: Promise<UpdateActionResult> | null = null
   private downloadedVersion: string | null = null
+  private downloadCancelled = false
   private installationPrepared = false
   private invokingInstall = false
   private restartRequired = false
@@ -92,7 +98,8 @@ export class AppUpdateController {
 
   constructor(deps: UpdaterDependencies) {
     this.deps = deps
-    this.state = { revision: 0, status: deps.enabled ? 'idle' : 'disabled', currentVersion: deps.currentVersion }
+    this.state = { revision: 0, status: deps.enabled ? 'idle' : 'disabled', currentVersion: deps.currentVersion,
+      ...(deps.updater.cancelDownload ? { canCancelDownload: true } : {}) }
     deps.updater.autoDownload = false
     deps.updater.autoInstallOnAppQuit = false
     // Setting channel in electron-updater can turn downgrade on, so reset it afterwards.
@@ -122,7 +129,14 @@ export class AppUpdateController {
       this.downloadedVersion = version as string
       this.publish({ status: 'downloaded', progress: undefined, error: undefined, errorStage: undefined })
     })
+    this.listen('download-integrity', info => {
+      const value = record(info)
+      if (this.state.status === 'downloading' && /^[a-f0-9]{64}$/.test(String(value.expected)) && /^[a-f0-9]{64}$/.test(String(value.actual))) {
+        this.publish({ integrity: { algorithm: 'SHA-256', expected: String(value.expected), actual: String(value.actual) } })
+      }
+    })
     this.listen('error', error => {
+      if (this.downloadCancelled) return
       const stage: AppUpdateStage = this.state.status === 'downloading' ? 'download' : this.state.status === 'installing' ? 'install' : 'check'
       // NSIS reports some launch failures asynchronously after scheduling app.quit().
       // Its internal install latch cannot be reset via a public API: require an app restart.
@@ -197,15 +211,24 @@ export class AppUpdateController {
         !(this.state.status === 'available' || this.state.status === 'error' && this.state.errorStage === 'download')) {
       return { success: false, state: this.getState(), error: '请先检查并选择可用更新' }
     }
-    this.publish({ status: 'downloading', error: undefined, errorStage: undefined, progress: undefined })
+    this.downloadCancelled = false
+    this.publish({ status: 'downloading', error: undefined, errorStage: undefined, progress: undefined, integrity: undefined })
     this.downloadTask = Promise.resolve().then(async () => {
       try {
         await this.deps.updater.downloadUpdate()
-        if (this.state.status === 'downloading') this.fail('download', '更新包尚未完成验证，请重新下载')
-      } catch { if (this.state.status !== 'error') this.fail('download', '更新下载失败，请检查网络后重试') }
+        if (!this.downloadCancelled && this.state.status === 'downloading') this.fail('download', '更新包尚未完成验证，请重新下载')
+      } catch { if (!this.downloadCancelled && this.state.status !== 'error') this.fail('download', '更新下载失败，请检查网络后重试') }
       return { success: this.state.status === 'downloaded', state: this.getState(), error: this.state.error }
     }).finally(() => { this.downloadTask = null })
     return this.downloadTask
+  }
+  async cancelDownload(): Promise<UpdateActionResult> {
+    if (this.state.status !== 'downloading' || !this.deps.updater.cancelDownload) return { success: false, state: this.getState(), error: '当前下载不能取消' }
+    this.downloadCancelled = true
+    this.deps.updater.cancelDownload()
+    await this.downloadTask
+    this.publish({ status: 'available', progress: undefined, integrity: undefined, error: undefined, errorStage: undefined })
+    return { success: true, state: this.getState() }
   }
   async install(): Promise<UpdateActionResult> {
     if (this.installTask) return this.installTask

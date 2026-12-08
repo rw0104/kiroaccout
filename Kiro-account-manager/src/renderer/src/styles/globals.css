@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+/* Explicitly scoped controls preserve dense data rows and virtual row geometry. */
+:root[data-control-size="large"] [data-app-control="button"],
+:root[data-control-size="large"] .glass-toolbar button,
+:root[data-control-size="large"] .glass-toolbar select,
+:root[data-control-size="large"] .glass-toolbar input:not([type="checkbox"]):not([type="radio"]) {
+  min-height: 44px;
+  font-size: 15px;
+}
+:root[data-control-size="large"] [data-control-kind="icon"] { min-width: 44px; }
+
 @theme {
   /* ==================== 浅色模式 - F1 清新冰白蓝 ==================== */
   --color-background: #EEF2F8;

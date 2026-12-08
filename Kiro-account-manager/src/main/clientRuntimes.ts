@@ -8,6 +8,7 @@ import type { ExternalClientTarget } from '../shared/clientSwitch'
 import type { ClientSwitchRuntime } from './clientSwitch'
 import { createCliAccessAdapter } from './cliAccessAdapter'
 import { createCrewAccessAdapter } from './crewAccessAdapter'
+import { MacClientRuntimeRegistry } from './macClientRuntimes'
 import { assertCrewAccessContract, assertVerifiedCliAccessVersion, ClientCompatibilityError, crewAccessContractFiles, CREW_ACCESS_CONTRACT_FILES } from './clientCompatibility'
 
 const exec = promisify(execFile)
@@ -26,6 +27,8 @@ export interface ClientRuntimeDependencies {
   writeConfig(target: ExternalClientTarget, config: ClientRuntimeConfig): void
   helperPath: string
   platform?: NodeJS.Platform
+  arch?: string
+  processRunning?: (path: string, target: ExternalClientTarget) => Promise<boolean>
   home?: string
   env?: NodeJS.ProcessEnv
   /** Internal test seam. Production verifies Authenticode and the installed version. */
@@ -73,6 +76,7 @@ function resourceContents(files: readonly string[]): string {
  * not a tamper-proof boundary against a malicious process running as the same OS user.
  */
 export class ClientRuntimeRegistry {
+  private readonly mac?: MacClientRuntimeRegistry
   private readonly deps: ClientRuntimeDependencies
   private readonly platform: NodeJS.Platform
   private readonly home: string
@@ -84,6 +88,7 @@ export class ClientRuntimeRegistry {
   private localDataHome: Promise<string> | undefined
   constructor(deps: ClientRuntimeDependencies) {
     this.deps = deps; this.platform = deps.platform ?? process.platform; this.home = deps.home ?? homedir(); this.env = deps.env ?? process.env
+    if (this.platform === 'darwin') this.mac = new MacClientRuntimeRegistry({ ...deps, home: this.home, env: this.env })
   }
 
   private configuration(target: ExternalClientTarget): { snapshot: string; config: ClientRuntimeConfig | undefined } {
@@ -202,6 +207,7 @@ export class ClientRuntimeRegistry {
   }
 
   async configure(target: ExternalClientTarget, executablePath: string): Promise<void> {
+    if (this.mac) return this.mac.configure(target, executablePath)
     if (target !== 'cli' && target !== 'crew') throw new Error('invalid-client')
     const ticket = this.ticket(target)
     ticket.generation = this.invalidate(target)
@@ -218,6 +224,7 @@ export class ClientRuntimeRegistry {
   }
 
   get(target: ExternalClientTarget): Promise<ClientSwitchRuntime | undefined> {
+    if (this.mac) return this.mac.get(target)
     if (target !== 'cli' && target !== 'crew' || this.platform !== 'win32') return Promise.resolve(undefined)
     let ticket: ConfigurationTicket
     try { ticket = this.ticket(target) } catch { this.invalidate(target); return Promise.resolve(undefined) }
@@ -232,6 +239,7 @@ export class ClientRuntimeRegistry {
    * The repair service owns model-file checks and never receives account data here.
    */
   async crewInstallation(): Promise<CrewInstallationInfo | undefined> {
+    if (this.mac) return this.mac.crewInstallation()
     const runtime = await this.get('crew')
     const cached = this.cache.get('crew')
     if (!runtime || !cached || cached.runtime !== runtime || !this.adapter(runtime.id)) return undefined
@@ -241,6 +249,7 @@ export class ClientRuntimeRegistry {
   }
 
   adapter(runtimeId: string): ClientSwitchRuntime['adapter'] | undefined {
+    if (this.mac) return this.mac.adapter(runtimeId)
     for (const [target, cached] of this.cache) if (cached.runtime.id === runtimeId) {
       try {
         if (this.current(target, cached.ticket) && resourceStats(this.resources(cached.executablePath, target)) === cached.statFingerprint) return cached.runtime.adapter

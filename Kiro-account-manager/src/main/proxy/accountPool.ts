@@ -136,7 +136,7 @@ export class AccountPool {
     if (!expectedRefreshToken || !rotation.accessToken || !Number.isFinite(rotation.expiresAt) || rotation.expiresAt <= Date.now()) return
     for (const expected of expectedAccounts) {
       const account = this.accounts.get(expected.id)
-      if (!account || account.refreshToken !== expectedRefreshToken ||
+      if (!account || account.authMethod === 'api_key' || account.refreshToken !== expectedRefreshToken ||
           account.accessToken !== expected.accessToken || account.expiresAt !== expected.expiresAt ||
           account.clientId !== expected.clientId || account.clientSecret !== expected.clientSecret ||
           account.provider !== expected.provider || account.authMethod !== expected.authMethod ||

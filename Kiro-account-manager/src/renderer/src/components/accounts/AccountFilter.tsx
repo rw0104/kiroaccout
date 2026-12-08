@@ -4,6 +4,7 @@ import { useAccountsStore } from '@/store/accounts'
 import { useTranslation } from '@/hooks/useTranslation'
 import type { AccountFilter as FilterType, SubscriptionType, AccountStatus, IdpType } from '@/types/account'
 import { cn } from '@/lib/utils'
+import { localDateTimeValue } from '../../../../shared/accountListControls'
 
 const SubscriptionOptions: { value: SubscriptionType; label: string; color: string; activeColor: string }[] = [
   { value: 'Free', label: 'KIRO FREE', color: 'text-gray-500 border-gray-300', activeColor: 'bg-gray-500 text-white border-gray-500' },
@@ -58,7 +59,7 @@ function toRgba(argbColor: string): string {
 const DOMAIN_DISPLAY_LIMIT = 16
 
 export function AccountFilterPanel(): React.ReactNode {
-  const { filter, setFilter, clearFilter, tags, accounts, getStats } = useAccountsStore()
+  const { filter, setFilter, clearFilter, tags, accounts, getStats, maskPrivateValue } = useAccountsStore()
   const { t } = useTranslation()
   const isEn = t('common.unknown') === 'Unknown'
   const StatusOptions = isEn ? StatusOptionsEn : StatusOptionsZh
@@ -101,6 +102,9 @@ export function AccountFilterPanel(): React.ReactNode {
     filter.usageMax !== undefined ||
     filter.daysRemainingMin !== undefined ||
     filter.daysRemainingMax !== undefined ||
+    filter.totalCreditsMin !== undefined || filter.totalCreditsMax !== undefined ||
+    filter.remainingCreditsMin !== undefined || filter.remainingCreditsMax !== undefined ||
+    filter.createdFrom !== undefined || filter.createdTo !== undefined ||
     filter.bannedOnly
   )
 
@@ -254,7 +258,7 @@ export function AccountFilterPanel(): React.ReactNode {
                         style={isActive ? { backgroundColor: toRgba(tag.color) } : undefined}
                         onClick={() => toggleArrayFilter('tagIds', tag.id)}
                       >
-                        {tag.name}
+                        {maskPrivateValue('tags', tag.name)}
                       </button>
                     )
                   })}
@@ -271,7 +275,7 @@ export function AccountFilterPanel(): React.ReactNode {
                 max="100"
                 placeholder="min"
                 className="w-14 px-1.5 py-0.5 text-xs rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg-subtle)] backdrop-blur-md focus:outline-none focus:ring-2 focus:ring-primary/40"
-                value={filter.usageMin ?? ''}
+                value={filter.usageMin !== undefined ? filter.usageMin * 100 : ''}
                 onChange={(e) =>
                   setRangeFilter(
                     'usageMin',
@@ -336,6 +340,24 @@ export function AccountFilterPanel(): React.ReactNode {
                 }
               />
               <span className="text-xs text-muted-foreground">{isEn ? 'd' : '天'}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 border-t pt-3">
+            {([
+              ['totalCreditsMin', 'totalCreditsMax', isEn ? 'Total credits' : '总积分'],
+              ['remainingCreditsMin', 'remainingCreditsMax', isEn ? 'Remaining credits' : '剩余积分']
+            ] as const).map(([minKey, maxKey, label]) => <label key={minKey} className="flex items-center gap-1 text-xs">
+              <span className="text-muted-foreground">{label}</span>
+              <input type="number" min="0" step="any" aria-label={`${label} ${isEn ? 'minimum' : '下限'}`} placeholder="min" value={filter[minKey] ?? ''} className="w-20 rounded border bg-background px-2 py-1" onChange={event => setRangeFilter(minKey, maxKey, event.target.value === '' ? undefined : Math.max(0, Number(event.target.value)), filter[maxKey])} />
+              <span>–</span>
+              <input type="number" min="0" step="any" aria-label={`${label} ${isEn ? 'maximum' : '上限'}`} placeholder="max" value={filter[maxKey] ?? ''} className="w-20 rounded border bg-background px-2 py-1" onChange={event => setRangeFilter(minKey, maxKey, filter[minKey], event.target.value === '' ? undefined : Math.max(0, Number(event.target.value)))} />
+            </label>)}
+            <div className="flex flex-wrap items-center gap-1 text-xs">
+              <span className="text-muted-foreground">{isEn ? 'Imported' : '导入时间'}</span>
+              <input type="datetime-local" step="1" aria-label={isEn ? 'Imported after' : '导入开始时间'} value={localDateTimeValue(filter.createdFrom)} className="rounded border bg-background px-2 py-1" onChange={event => setFilter({ ...filter, createdFrom: event.target.value ? new Date(event.target.value).getTime() : undefined })} />
+              <span>–</span>
+              <input type="datetime-local" step="1" aria-label={isEn ? 'Imported before' : '导入结束时间'} value={localDateTimeValue(filter.createdTo)} className="rounded border bg-background px-2 py-1" onChange={event => setFilter({ ...filter, createdTo: event.target.value ? new Date(event.target.value).getTime() + 999 : undefined })} />
             </div>
           </div>
 

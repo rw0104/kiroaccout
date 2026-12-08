@@ -32,6 +32,7 @@ import { AddOnCredits } from './AddOnCredits'
 import { ClientSwitchDialog } from './ClientSwitchDialog'
 import { getSubscriptionColor } from './_helpers'
 import { normalizeSubscriptionType } from '../../../../shared/accountSubscription'
+import { formatAccountDisplayLabel } from '../../../../shared/accountPrivacy'
 
 // 解析 ARGB 颜色转换为 CSS rgba
 function toRgba(argbColor: string): string {
@@ -76,6 +77,7 @@ function generateGlowStyle(tagColors: string[]): React.CSSProperties {
 }
 
 interface AccountCardProps {
+  compact?: boolean
   account: Account
   tags: Map<string, AccountTag>
   groups: Map<string, AccountGroup>
@@ -99,14 +101,6 @@ const StatusLabelsEn: Record<string, string> = {
   error: 'Error',
   refreshing: 'Refreshing',
   unknown: 'Unknown'
-}
-
-// 获取账户显示名称：昵称优先，无则邮箱，无邮箱则 userId
-function getDisplayName(account: Account): string {
-  if (account.nickname) return account.nickname
-  if (account.email) return account.email
-  if (account.userId) return account.userId
-  return 'Unknown'
 }
 
 // 格式化 Token 到期时间
@@ -136,6 +130,7 @@ function formatTokenExpiry(expiresAt: number, isEn: boolean): string {
 }
 
 export const AccountCard = memo(function AccountCard({
+  compact = false,
   account,
   tags,
   groups,
@@ -146,12 +141,15 @@ export const AccountCard = memo(function AccountCard({
 }: AccountCardProps) {
   const {
     setActiveAccount,
-    removeAccount,
+    trashAccount,
     checkAccountStatus,
     refreshAccountToken,
     toggleSelection,
     maskEmail,
     maskNickname,
+    maskPrivateValue,
+    privacyMode,
+    privacyFields,
     usagePrecision,
     updateAccountStatus,
     isAccountOperationPending,
@@ -160,12 +158,14 @@ export const AccountCard = memo(function AccountCard({
     unbindAccountFromProxy
   } = useAccountsStore(useShallow(state => ({
     setActiveAccount: state.setActiveAccount,
-    removeAccount: state.removeAccount,
+    trashAccount: state.trashAccount,
     checkAccountStatus: state.checkAccountStatus,
     refreshAccountToken: state.refreshAccountToken,
     toggleSelection: state.toggleSelection,
     maskEmail: state.maskEmail,
     maskNickname: state.maskNickname,
+    maskPrivateValue: state.maskPrivateValue,
+    privacyFields: state.privacyFields,
     privacyMode: state.privacyMode,
     usagePrecision: state.usagePrecision,
     updateAccountStatus: state.updateAccountStatus,
@@ -210,6 +210,15 @@ export const AccountCard = memo(function AccountCard({
 
   const { t } = useTranslation()
   const isEn = t('common.unknown') === 'Unknown'
+  const displayLabel = useMemo(
+    () => formatAccountDisplayLabel(account, privacyMode, privacyFields, isEn ? 'Unknown' : '未知'),
+    [account, privacyMode, privacyFields, isEn]
+  )
+  const primaryContactLabel = account.email
+    ? maskEmail(account.email)
+    : account.userId
+      ? maskPrivateValue('userId', account.userId)
+      : displayLabel
 
   // 格式化使用量数值
   const formatUsage = (value: number): string => {
@@ -258,9 +267,9 @@ export const AccountCard = memo(function AccountCard({
   }
 
   const handleDelete = async (): Promise<void> => {
-    if (confirm(isEn ? `Delete account ${getDisplayName(account)}?` : `确定要删除账号 ${getDisplayName(account)} 吗？`)) {
-      try { await removeAccount(account.id) }
-      catch (error) { alert((isEn ? 'Delete failed: ' : '删除失败：') + (error instanceof Error ? error.message : 'Account retained')) }
+    if (confirm(isEn ? `Move account ${displayLabel} to the recycle bin? Restoring it will require signing in again.` : `将账号 ${displayLabel} 移入回收站？恢复后需要重新登录。`)) {
+      try { await trashAccount(account.id) }
+      catch (error) { alert((isEn ? 'Move failed: ' : '移入回收站失败：') + (error instanceof Error ? error.message : 'Account retained')) }
     }
   }
 
@@ -477,7 +486,7 @@ export const AccountCard = memo(function AccountCard({
       {account.isActive && isUnauthorized && (
         <div className="banned-badge" title={t('accounts.card.banned')} />
       )}
-      <CardContent className="p-4 flex-1 flex flex-col gap-3 overflow-hidden">
+      <CardContent className={cn('flex-1 flex flex-col overflow-hidden', compact ? 'p-3 gap-2' : 'p-4 gap-3')}>
         {/* Header: Checkbox, Email/Nickname, Group */}
         <div className="flex gap-3 items-start">
            {/* Checkbox */}
@@ -503,7 +512,7 @@ export const AccountCard = memo(function AccountCard({
                      "font-semibold text-sm truncate cursor-pointer transition-colors",
                      emailCopied ? "text-success" : "text-foreground/90 hover:text-primary"
                    )}
-                   title={`${getDisplayName(account)} (${isEn ? 'Click to copy' : '点击复制'})`}
+                   title={`${primaryContactLabel} (${isEn ? 'Click to copy' : '点击复制'})`}
                    onClick={(e) => {
                      e.stopPropagation()
                      const text = account.email || account.userId || ''
@@ -513,7 +522,7 @@ export const AccountCard = memo(function AccountCard({
                        setTimeout(() => setEmailCopied(false), 1500)
                      }
                    }}
-                 >{emailCopied ? (isEn ? 'Copied!' : '已复制!') : (account.email ? maskEmail(account.email) : getDisplayName(account))}</h3>
+                 >{emailCopied ? (isEn ? 'Copied!' : '已复制!') : primaryContactLabel}</h3>
                  {/* Status Badge */}
                  <div className={cn(
                     "text-[10px] font-medium px-2 py-0.5 rounded-full flex items-center gap-1 flex-shrink-0",
@@ -548,13 +557,14 @@ export const AccountCard = memo(function AccountCard({
                       className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground flex items-center gap-1"
                       style={{ color: accountGroup.color, backgroundColor: accountGroup.color + '15' }}
                     >
-                      <FolderOpen className="w-3 h-3" /> {accountGroup.name}
+                      <FolderOpen className="w-3 h-3" /> {maskPrivateValue('group', accountGroup.name)}
                     </span>
                   )}
               </div>
            </div>
         </div>
 
+        {account.notes && <p className="truncate text-xs text-muted-foreground" title={maskPrivateValue('notes', account.notes)}>{maskPrivateValue('notes', account.notes)}</p>}
         {/* Badges Row */}
         <div className="flex items-center gap-2 flex-wrap">
             <Badge 
@@ -585,8 +595,8 @@ export const AccountCard = memo(function AccountCard({
                 onClick={(e) => {
                   e.stopPropagation()
                   if (confirm(isEn
-                    ? `Unbind ${account.email} from ${boundProxy.host}:${boundProxy.port}?`
-                    : `解绑 ${account.email} 与 ${boundProxy.host}:${boundProxy.port}？`
+                    ? `Unbind ${displayLabel} from ${boundProxy.host}:${boundProxy.port}?`
+                    : `解绑 ${displayLabel} 与 ${boundProxy.host}:${boundProxy.port}？`
                   )) {
                     unbindAccountFromProxy(account.id)
                   }
@@ -675,7 +685,7 @@ export const AccountCard = memo(function AccountCard({
         </div>
 
         {/* Detailed Quotas - Compact list */}
-        <div className="space-y-1.5 min-h-0 overflow-y-auto pr-1 text-[10px] max-h-24">
+        {!compact && <div className="space-y-1.5 min-h-0 overflow-y-auto pr-1 text-[10px] max-h-24">
            <AddOnCredits credits={account.usage.addOnCredits} isEn={isEn} precision={usagePrecision} />
            {/* 基础额度 */}
            {account.usage.baseLimit !== undefined && account.usage.baseLimit > 0 && (
@@ -727,6 +737,7 @@ export const AccountCard = memo(function AccountCard({
            ))}
         </div>
         
+        }
         {/* Tags - placed before footer */}
         {accountTags.length > 0 && (
           <div className="flex flex-wrap gap-1 mt-auto pt-2">
@@ -736,7 +747,7 @@ export const AccountCard = memo(function AccountCard({
                 className="px-1.5 py-0.5 text-[10px] rounded-sm text-white font-medium shadow-sm"
                 style={{ backgroundColor: toRgba(tag.color) }}
               >
-                {tag.name}
+                {maskPrivateValue('tags', tag.name)}
               </span>
             ))}
              {accountTags.length > 4 && (
@@ -809,7 +820,7 @@ export const AccountCard = memo(function AccountCard({
                   <Edit className="h-3.5 w-3.5" />
                </Button>
                
-               <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive transition-colors" onClick={(e) => { e.stopPropagation(); handleDelete() }} title={isEn ? 'Delete' : '删除'}>
+               <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive transition-colors" onClick={(e) => { e.stopPropagation(); handleDelete() }} title={isEn ? 'Move to recycle bin' : '移入回收站'}>
                   <Trash2 className="h-3.5 w-3.5" />
                </Button>
             </div>
@@ -834,7 +845,7 @@ export const AccountCard = memo(function AccountCard({
         <ClientSwitchDialog
           key={account.id}
           accountId={account.id}
-          accountLabel={account.nickname ? maskNickname(account.nickname) : account.email ? maskEmail(account.email) : getDisplayName(account)}
+          accountLabel={displayLabel}
           isCurrentAccount={account.isActive}
           isEn={isEn}
           api={window.api.clientSwitch}
@@ -860,7 +871,7 @@ export const AccountCard = memo(function AccountCard({
             <div className="p-4 space-y-4">
               <div className="space-y-2">
                 <label className="text-xs font-medium text-muted-foreground">{isEn ? 'Account' : '账户'}</label>
-                <div className="text-sm font-medium">{getDisplayName(account)}</div>
+                <div className="text-sm font-medium">{displayLabel}</div>
               </div>
               <div className="space-y-2">
                 <label className="text-xs font-medium text-muted-foreground">{isEn ? 'Error Details' : '错误详情'}</label>

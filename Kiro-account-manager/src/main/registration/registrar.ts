@@ -1,5 +1,6 @@
 import { SessionClient, type ModuleClient } from 'tlsclientwrapper'
 import { acquireModuleClient } from './tlsClientPool'
+import { recordOutboundRequest } from '../outboundAudit'
 import { fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici'
 import { RegistrationConfig } from './config'
 import { BrowserIdentity, randomIdentity } from './browser-identity'
@@ -534,12 +535,16 @@ export class Registrar {
     let lastErr: unknown = null
     let sessionRefreshed = false // 整个请求最多换 1 次 proxy session，避免频繁停建代理链
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const started = Date.now()
+      let observed = false
       try {
         const resp = method === 'GET'
           ? await this.session!.get(url, { headers })
           : await this.session!.post(url, body ?? '', { headers })
         const decoded = this.decodeBody(resp.body)
         const status = resp.status
+        recordOutboundRequest(url, method, status, Date.now() - started, 'tls')
+        observed = true
         if (attempt < maxAttempts && this.isTransientResponse(status, decoded)) {
           const broken = status === 0 || /eof|reset|failed to do request/i.test(decoded)
           // 超时类（出口 IP 慢/被限/隧道挂起）：重建 TLS 同 IP 无用，换 proxy session 切换出口 IP
@@ -562,6 +567,7 @@ export class Registrar {
         }
         return { body: decoded, status, headers: (resp.headers || {}) as Record<string, string | string[]> }
       } catch (err: unknown) {
+        if (!observed) recordOutboundRequest(url, method, 0, Date.now() - started, 'tls')
         lastErr = err
         if (attempt < maxAttempts && this.isRecoverableTlsClientError(err)) {
           this.log(`[TLS] ${method} 可恢复错误，重建 TLS 退避重试 ${attempt}/${maxAttempts - 1}`)

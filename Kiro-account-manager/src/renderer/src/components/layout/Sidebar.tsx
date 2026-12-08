@@ -1,4 +1,4 @@
-import { Home, Users, Settings, Info, ChevronRight, Fingerprint, Sparkles, Server, Shield, UserPlus, CreditCard, ScrollText, Network, Bell, Stethoscope, Archive } from 'lucide-react'
+import { Home, Users, Settings, Info, ChevronRight, Fingerprint, Sparkles, Server, Shield, UserPlus, CreditCard, ScrollText, Network, Bell, Stethoscope, Archive, KeyRound } from 'lucide-react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { cn } from '@/lib/utils'
 import kiroLogo from '@/assets/kiro-high-resolution-logo-transparent.png'
@@ -6,7 +6,7 @@ import kiroLogoSmall from '@/assets/Kiro Logo.svg'
 import { useAccountsStore } from '@/store/accounts'
 import { useTranslation } from '@/hooks/useTranslation'
 
-export type PageType = 'home' | 'accounts' | 'machineId' | 'kiroSettings' | 'kiroInstances' | 'proxy' | 'kproxy' | 'proxyPool' | 'register' | 'subscription' | 'webhooks' | 'diagnose' | 'configSync' | 'logs' | 'settings' | 'about'
+export type PageType = 'home' | 'accounts' | 'officialKeys' | 'machineId' | 'kiroSettings' | 'kiroInstances' | 'proxy' | 'kproxy' | 'proxyPool' | 'register' | 'subscription' | 'webhooks' | 'diagnose' | 'configSync' | 'logs' | 'settings' | 'about'
 
 interface SidebarProps {
   currentPage: PageType
@@ -15,9 +15,10 @@ interface SidebarProps {
   onToggleCollapse: () => void
 }
 
-const menuItemsConfig: { id: PageType; labelKey: string; icon: React.ElementType }[] = [
+export const navigationItems: { id: PageType; labelKey: string; icon: React.ElementType }[] = [
   { id: 'home', labelKey: 'nav.home', icon: Home },
   { id: 'accounts', labelKey: 'nav.accounts', icon: Users },
+  { id: 'officialKeys', labelKey: 'nav.officialKeys', icon: KeyRound },
   { id: 'machineId', labelKey: 'nav.machineId', icon: Fingerprint },
   { id: 'kiroSettings', labelKey: 'nav.kiroSettings', icon: Sparkles },
   { id: 'kiroInstances', labelKey: 'nav.kiroInstances', icon: Users },
@@ -84,7 +85,7 @@ export function Sidebar({ currentPage, onPageChange, collapsed, onToggleCollapse
 
       {/* Menu Items */}
       <nav className="flex-1 py-3 px-2 space-y-1 overflow-y-auto">
-        {menuItemsConfig.map((item) => {
+        {navigationItems.map((item) => {
           const Icon = item.icon
           const isActive = currentPage === item.id
           const label = t(item.labelKey)

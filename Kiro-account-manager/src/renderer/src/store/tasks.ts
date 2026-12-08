@@ -47,6 +47,8 @@ export interface TaskEntry {
   error?: string
   /** 取消回调：调用方注册，UI 可点击取消按钮调用 */
   onCancel?: () => void
+  /** Background owners publish their terminal state after in-flight work has drained. */
+  cancelMode?: 'deferred'
   /** 暂停回调（仅支持暂停的任务） */
   onPause?: () => void
   /** 恢复回调 */
@@ -166,6 +168,7 @@ export const useTaskStore = create<TasksStore>()((set, get) => ({
       lastMessage: input.lastMessage,
       error: input.error,
       onCancel: input.onCancel,
+      cancelMode: input.cancelMode,
       onPause: input.onPause,
       onResume: input.onResume,
       createdAt: now,
@@ -234,6 +237,7 @@ export const useTaskStore = create<TasksStore>()((set, get) => ({
   cancelTask: (id) => {
     const task = get().tasks.get(id)
     try { task?.onCancel?.() } catch { /* ignore */ }
+    if (task?.cancelMode === 'deferred') return
     set((state) => {
       const next = new Map(state.tasks)
       const existing = next.get(id)

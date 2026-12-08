@@ -108,6 +108,7 @@ export interface Account {
   email: string
   password?: string // 注册密码（卡密导出/导入用）
   nickname?: string // 自定义别名
+  notes?: string // 用户备注，不参与认证或身份匹配
   sourceAccountNames?: string[] // 导入时的原始账号，仅用于搜索，不参与认证或身份匹配
   idp: IdpType
   userId?: string
@@ -165,6 +166,12 @@ export interface AccountFilter {
   emailDomains?: string[] // 邮箱域名后缀（@ 之后的部分，小写）
   usageMin?: number // 使用量百分比
   usageMax?: number
+  totalCreditsMin?: number
+  totalCreditsMax?: number
+  remainingCreditsMin?: number
+  remainingCreditsMax?: number
+  createdFrom?: number
+  createdTo?: number
   daysRemainingMin?: number
   daysRemainingMax?: number
   bannedOnly?: boolean // 仅显示封禁账号
@@ -205,6 +212,7 @@ export interface AccountExportData {
  * 账号导入项（简化格式）
  */
 export interface AccountImportItem {
+  notes?: string
   email: string
   password?: string
   refreshToken: string

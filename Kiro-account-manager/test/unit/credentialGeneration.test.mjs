@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { mergeAccountSubscription, normalizeAccountSubscription, normalizeSubscriptionType } from '../../src/shared/accountSubscription.ts'
+import { DEFAULT_ACCOUNT_SORT, compareAccountsForSort, normalizeAccountFilter, normalizeAccountSort } from '../../src/shared/accountListControls.ts'
 
 import { applyManagerTokenRotation } from '../../src/main/managerAccountRefresh.ts'
 
@@ -74,6 +75,7 @@ function fixture(api = {}) {
   const set = value => Object.assign(state, typeof value === 'function' ? value(state) : value)
   const context = vm.createContext({ pendingRotationHealth: new WeakMap(), get, set, window: { api: { saveAccounts: async data => { writes.push(JSON.parse(JSON.stringify(data))) }, getAppVersion: async () => 'synthetic', ...api } }, console: { log() {}, warn() {}, error() {} }, Date,
     mergeAccountSubscription, normalizeAccountSubscription, normalizeSubscriptionType,
+    DEFAULT_ACCOUNT_SORT, compareAccountsForSort, normalizeAccountFilter, normalizeAccountSort,
     DEFAULT_PROXY_POOL_CONFIG: {}, generateRandomMachineId: () => 'f'.repeat(64), queueMicrotask() {},
     setTimeout: callback => { const id = ++timerId; timers.set(id, callback); return id }, clearTimeout: id => timers.delete(id),
     setInterval: callback => { const id = ++timerId; intervals.set(id, callback); return id }, clearInterval: id => intervals.delete(id),

@@ -148,7 +148,7 @@ export function UpdateDialog(): React.ReactNode {
           </div>
         </header>
         <div data-testid="app-update-body" className="min-h-0 overflow-y-auto overscroll-contain p-5 sm:px-6 space-y-5">
-          {status === 'disabled' && <p className="text-sm leading-relaxed text-muted-foreground">{isEn ? 'In-app installation is available in the Windows release build.' : '开发环境和未支持的平台不启用更新安装。'}</p>}
+          {status === 'disabled' && <p className="text-sm leading-relaxed text-muted-foreground">{isEn ? 'In-app installation is available in supported packaged releases.' : '开发环境和未支持的平台不启用更新安装。'}</p>}
           {status === 'idle' && <p className="text-sm leading-relaxed text-muted-foreground">{isEn ? 'Check for a stable release. You choose when to download and install it.' : '检查新的正式版本，由你决定何时下载和安装。'}</p>}
           {status === 'checking' && <p className="flex items-center gap-2 text-sm" role="status"><RefreshCw className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" />{isEn ? 'Checking for updates…' : '正在检查更新…'}</p>}
           {status === 'not-available' && <p className="flex items-center gap-2 text-sm" role="status"><CheckCircle className="h-4 w-4 shrink-0 text-success" />{isEn ? 'No newer stable version is available.' : '当前没有更新的正式版本。'}</p>}
@@ -157,6 +157,12 @@ export function UpdateDialog(): React.ReactNode {
             <Progress value={percentage} indicatorClassName="bg-primary" role="progressbar" aria-label={isEn ? 'Download progress' : '下载进度'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage} />
             {state?.progress && <div className="flex flex-wrap justify-between gap-x-4 gap-y-1 text-sm text-muted-foreground tabular-nums"><span>{formatBytes(state.progress.transferred)} / {formatBytes(state.progress.total)}</span><span>{formatBytes(state.progress.bytesPerSecond)}/s</span></div>}
             <p className="text-sm text-muted-foreground">{isEn ? 'You can close this panel; the download continues.' : '可以关闭此面板，下载会继续。'}</p>
+            {state?.canCancelDownload && <Button variant="outline" onClick={() => void window.api.cancelDownloadUpdate().catch(() => setRequestError(isEn ? 'Could not cancel the download.' : '取消下载失败。'))}>{isEn ? 'Cancel download' : '取消下载'}</Button>}
+          </section>}
+          {state?.integrity && <section className="space-y-2 text-xs" aria-label="SHA-256">
+            <p className="font-medium">SHA-256</p>
+            <p>{isEn ? 'Release checksum' : '发布校验值'}：<code className="break-all">{state.integrity.expected}</code></p>
+            <p>{isEn ? 'Downloaded checksum' : '下载校验值'}：<code className="break-all">{state.integrity.actual}</code></p>
           </section>}
           {status === 'downloaded' && <div className="flex items-start gap-3 text-sm leading-relaxed" role="status"><CheckCircle className="mt-0.5 h-5 w-5 shrink-0 text-success" /><p>{isEn ? 'The package is verified. Confirm to save account data, then restart and install.' : '更新包已通过校验。确认后会先保存账户资料，再重启并安装。'}</p></div>}
           {status === 'installing' && <div className="flex items-start gap-3 text-sm leading-relaxed" role="status"><RefreshCw className="mt-0.5 h-5 w-5 shrink-0 animate-spin motion-reduce:animate-none" /><p>{isEn ? 'Saving account data and preparing installation. Keep this window open until preparation finishes.' : '正在保存账户资料并准备安装，准备完成前请保持此窗口开启。'}</p></div>}

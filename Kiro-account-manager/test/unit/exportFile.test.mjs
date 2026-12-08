@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { createAccountExport } from '../../src/shared/accountExport.ts'
+import * as accountTextTransfer from '../../src/shared/accountTextTransfer.ts'
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
 
@@ -60,12 +61,13 @@ function dialogHarness({ format = 'json', scope = 'selected', includeCredentials
     navigator: { clipboard: { async writeText(content) { copied.push(content) } } },
     require(name) {
       if (name === 'react') return {
-        useState(initial) { const index = hook++; return [index < states.length ? states[index] : initial, () => {}] },
+        useState(initial) { const index = hook++; return [index < states.length ? states[index] : typeof initial === 'function' ? initial() : initial, () => {}] },
         useRef(initial) { return { current: initial } }, useEffect() {}
       }
       if (name === '@/store/accounts') return { useAccountsStore: select => select(store) }
       if (name === '@/hooks/useTranslation') return { useTranslation: () => ({ t: () => 'Unknown' }) }
       if (name.includes('shared/accountExport')) return { createAccountExport }
+      if (name.includes('shared/accountTextTransfer')) return accountTextTransfer
       return {}
     }
   })

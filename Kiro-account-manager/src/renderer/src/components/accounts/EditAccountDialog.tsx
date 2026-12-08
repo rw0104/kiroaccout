@@ -46,6 +46,7 @@ export function EditAccountDialog({
 
   // 可编辑字段
   const [nickname, setNickname] = useState('')
+  const [notes, setNotes] = useState('')
   const [sourceAccountNamesText, setSourceAccountNamesText] = useState('')
   const verifiedChangesRef = useRef(false)
 
@@ -102,6 +103,7 @@ export function EditAccountDialog({
         clientSecretExpiresAt: account.credentials.clientSecretExpiresAt
       }
       setNickname(account.nickname || '')
+      setNotes(account.notes || '')
       setSourceAccountNamesText(mergeSourceAccountNames(account.sourceAccountNames).join('\n'))
       verifiedChangesRef.current = false
       
@@ -215,6 +217,7 @@ export function EditAccountDialog({
 
     const metadata = {
       nickname: nickname || undefined,
+      notes: notes.trim() || undefined,
       sourceAccountNames: mergeSourceAccountNames(sourceAccountNamesText.split(/\r?\n/))
     }
     const credentialsChanged = refreshToken !== (account.credentials.refreshToken || '') ||
@@ -338,6 +341,10 @@ export function EditAccountDialog({
             />
           </div>
 
+          <div className="space-y-2">
+            <label htmlFor="account-notes" className="text-sm font-medium">{isEn ? 'Notes' : '备注'}</label>
+            <textarea id="account-notes" rows={2} maxLength={2000} value={notes} onChange={event => setNotes(event.target.value)} placeholder={isEn ? 'Purpose, source or other details' : '用途、来源或其他说明'} className="w-full rounded-xl border border-input bg-background/50 px-3 py-2 text-sm" />
+          </div>
           {/* 原始账号：独立于登录邮箱，仅用于查找 */}
           <div className="space-y-2">
             <label htmlFor="source-account-names" className="text-sm font-medium">{t('accounts.originalAccount')}</label>

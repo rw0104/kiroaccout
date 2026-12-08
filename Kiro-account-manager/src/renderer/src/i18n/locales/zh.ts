@@ -44,6 +44,7 @@ const zh = {
   nav: {
     home: '主页',
     accounts: '账户管理',
+    officialKeys: '官方 API Key',
     machineId: '机器码',
     kiroSettings: 'Kiro 设置',
     kiroInstances: 'Kiro 隔离多开',

@@ -9,6 +9,7 @@ import type { Account } from '@/types/account'
 import { Plus } from 'lucide-react'
 
 interface AccountGridProps {
+  compact?: boolean
   onAddAccount: () => void
   onEditAccount: (account: Account) => void
 }
@@ -22,7 +23,8 @@ const GAP = 16
 // 内部 px-1 (4px*2 = 8px) 给 box-shadow 留 buffer
 const PADDING_X = 8
 
-export function AccountGrid({ onAddAccount, onEditAccount }: AccountGridProps): React.ReactNode {
+export function AccountGrid({ onAddAccount, onEditAccount, compact = false }: AccountGridProps): React.ReactNode {
+  const cardHeight = compact ? 288 : CARD_HEIGHT
   const parentRef = useRef<HTMLDivElement>(null)
   const [detailAccount, setDetailAccount] = useState<Account | null>(null)
   const [isRefreshing, setIsRefreshing] = useState(false)
@@ -103,11 +105,12 @@ export function AccountGrid({ onAddAccount, onEditAccount }: AccountGridProps): 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => CARD_HEIGHT,
+    estimateSize: () => cardHeight,
     overscan: 2
   })
 
   const items = virtualizer.getVirtualItems()
+  useEffect(() => { virtualizer.measure() }, [compact, virtualizer])
 
   return (
     <div
@@ -143,7 +146,7 @@ export function AccountGrid({ onAddAccount, onEditAccount }: AccountGridProps): 
                     <div
                       key="add-button"
                       className="flex items-center justify-center border-2 border-dashed border-muted-foreground/20 rounded-xl cursor-pointer hover:border-primary/50 hover:bg-primary/5 transition-colors flex-shrink-0"
-                      style={{ width: cardWidth, height: CARD_HEIGHT - GAP }}
+                      style={{ width: cardWidth, height: cardHeight - GAP }}
                       onClick={onAddAccount}
                     >
                       <div className="flex flex-col items-center gap-2 text-muted-foreground">
@@ -152,8 +155,9 @@ export function AccountGrid({ onAddAccount, onEditAccount }: AccountGridProps): 
                       </div>
                     </div>
                   ) : (
-                    <div key={item.id} className="flex-shrink-0" style={{ width: cardWidth, height: CARD_HEIGHT - GAP }}>
+                    <div key={item.id} className="flex-shrink-0" style={{ width: cardWidth, height: cardHeight - GAP }}>
                       <AccountCard
+                        compact={compact}
                         account={item}
                         tags={tags}
                         groups={groups}

@@ -9,6 +9,8 @@ const ts = createRequire(new URL('package.json', app))('typescript')
 const { TokenRefreshService, refreshFailureDiagnostic } = await import(new URL('src/main/authRefresh.ts', app))
 const { accountProbeFailure, userInfoFailure, preserveRefreshStatus } = await import(new URL('src/main/accountProbe.ts', app))
 const { resolveAccountProxyUrl } = await import(new URL('src/main/accountProxyBinding.ts', app))
+const { RefreshTaskService } = await import(new URL('src/main/refreshTasks.ts', app))
+const { assertAccountNotTrashed } = await import(new URL('src/main/accountTrashService.ts', app))
 const parse = name => ts.createSourceFile(name, readFileSync(new URL(name, app), 'utf8'), ts.ScriptTarget.Latest, true)
 const main = parse('src/main/index.ts'), renderer = parse('src/renderer/src/store/accounts.ts')
 function find(tree, predicate) {
@@ -60,6 +62,11 @@ async function scenario({ rendererOffset = 5000, responseKind = 'html403', enabl
     return task
   }
   let uiActions
+  const auditData = new Map()
+  const refreshTasks = new RefreshTaskService({
+    get: key => auditData.get(key),
+    set: (key, value) => auditData.set(key, structuredClone(value))
+  }, { now: () => epoch + elapsed, sleep: delay => new Promise(resolve => setTimeout(resolve, delay)) })
   const context = vm.createContext({
     Date: DateClock, Set, Map, Promise, Error, setTimeout, setInterval, clearTimeout: clearTimer, clearInterval: clearTimer,
     console: { log() {}, warn: (...args) => { if (String(args[0]).includes('tick failed')) errors.push(String(args[1])) }, error() {} },
@@ -71,13 +78,14 @@ async function scenario({ rendererOffset = 5000, responseKind = 'html403', enabl
     readMatchingKiroAuthToken: async () => null,
     refreshTokenByMethod: async (refreshToken, _clientId, _clientSecret, _region, _authMethod, proxyUrl) => service.refresh({ kind: 'social', refreshToken, proxyUrl }),
     refreshFailureDiagnostic, accountProbeFailure, userInfoFailure, preserveRefreshStatus, resolveAccountProxyUrl,
+    refreshTasks, assertManagedAccountNotTrashed: input => assertAccountNotTrashed(saved, input),
     mainWindow: { webContents: { send() {} } },
     get: () => ({ ...saved, accounts: new Map(Object.entries(accounts)), autoRefreshSyncInfo: true, autoSwitchEnabled: false, ...uiActions }),
-    window: { api: { backgroundBatchRefresh: (items, concurrency, syncInfo) => track('renderer', () => context.batch(items, concurrency, syncInfo)) } }
+    window: { api: { backgroundBatchRefresh: (items, concurrency, syncInfo, trigger) => track('renderer', () => context.batch(items, concurrency, syncInfo, trigger)) } }
   })
   vm.runInContext(compile(`globalThis.batch = ${batch}; ${mainFunctions}\n${rendererFunctions}\nglobalThis.uiActions={${rendererActions}};`), context)
   uiActions = context.uiActions
-  context.backgroundBatchRefreshImpl = (items, concurrency, syncInfo) => track('main', () => context.batch(items, concurrency, syncInfo))
+  context.backgroundBatchRefreshImpl = (items, concurrency, syncInfo, trigger) => track('main', () => context.batch(items, concurrency, syncInfo, trigger))
   if (enableMain) context.startMainPoolTokenRefresh()
   if (enableRenderer) setTimeout(() => uiActions.startAutoTokenRefresh(), rendererOffset)
   while (true) {
@@ -92,11 +100,15 @@ async function scenario({ rendererOffset = 5000, responseKind = 'html403', enabl
       item.callback()
     }
     // Drain production promise chains before advancing the next timer event.
-    for (let i = 0; i < 100; i++) await Promise.resolve()
+    // The audit gate serializes admission without serializing requests. Drain its
+    // admission chain before advancing the fake network clock.
+    for (let i = 0; i < 1000; i++) await Promise.resolve()
   }
   assert.deepEqual(errors, [])
   assert.equal(pending.size, 0)
   assert.equal(active, 0)
+  assert.ok(refreshTasks.list().length > 0)
+  assert.ok(refreshTasks.list().every(task => task.trigger === 'automatic'))
   return { window: '[0, 15 minutes)', rendererOffsetMs: rendererOffset, responseKind, enableMain, enableRenderer,
     accounts: 229, configuredConcurrency: 100, requests, peakConcurrentRequests: peak, countsByMinute,
     jobs: { main: jobs.filter(item => item.label === 'main').length, renderer: jobs.filter(item => item.label === 'renderer').length } }

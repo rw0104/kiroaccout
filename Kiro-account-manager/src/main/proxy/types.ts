@@ -251,7 +251,7 @@ export interface ClaudeStreamEvent {
 export interface KiroPayload {
   conversationState: KiroConversationState
   /** Local call metadata; the Runtime serializer never includes this in the service body. */
-  runtimeContext?: { clientAttribution?: string }
+  runtimeContext?: { clientAttribution?: string; hostedSearchDisabled?: boolean }
   profileArn?: string
   inferenceConfig?: KiroInferenceConfig
   additionalModelRequestFields?: Record<string, unknown>
@@ -362,6 +362,8 @@ export interface KiroReasoningContent {
 }
 
 export interface KiroRequestContext {
+  /** Internal request restriction, preserved when preparing an explicit tool_choice. */
+  hostedSearchDisabled?: boolean
   /** Explicit caller attribution, sent only as an optional Runtime header. */
   clientAttribution?: string
   editorState?: unknown
@@ -400,7 +402,9 @@ export interface ProxyAccount {
   /** Unix seconds, if supplied by a current client registration. */
   clientSecretExpiresAt?: number
   region?: string
-  authMethod?: 'social' | 'idc' | 'IdC' | 'external_idp'
+  authMethod?: 'social' | 'idc' | 'IdC' | 'external_idp' | 'api_key'
+  /** Raw library identifier; runtime pool IDs use an official-key: namespace. Never an OAuth account. */
+  officialKeyId?: string
   provider?: string
   profileArn?: string
   expiresAt?: number
@@ -541,6 +545,14 @@ export interface ProxyConfig {
   // - 'groups': 仅使用 multiAccountGroupIds 选中分组的账号；可包含特殊值 '__ungrouped__' 表示未分组账号
   multiAccountSelectionMode?: 'all' | 'groups'
   multiAccountGroupIds?: string[]
+  upstreamSource?: 'oauth' | 'apiKey'
+  officialKeySelectionMode?: 'all' | 'groups' | 'specific'
+  officialKeyIds?: string[]
+  officialKeyGroupIds?: string[]
+  hostedWebSearch?: boolean
+  hostedWebSearchMaxCalls?: number
+  apiKeyUsageHistoryLimit?: number
+  apiKeyUsageRetentionDays?: number
   // 模型映射规则
   modelMappings?: ModelMappingRule[]
 

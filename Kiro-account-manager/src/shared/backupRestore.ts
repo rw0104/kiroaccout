@@ -309,6 +309,7 @@ export function planBackupRestore(backup: BackupPayload, ctx: RestoreContext): B
       idp: credential.provider,
       password: credential.password,
       nickname: credential.nickname,
+      notes: credential.notes,
       sourceAccountNames: credential.sourceAccountNames,
       machineId: nonEmptyString(src.machineId) ?? ctx.generateMachineId(),
       credentials: {

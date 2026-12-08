@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
+import { sourceAllowsAccount } from '../../src/main/proxy/officialKeyPool.ts'
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
 
@@ -14,7 +15,7 @@ function retryHarness() {
   const compiled = ts.transpileModule(`class Subject { ${members.map(node => node.getText(tree)).join('\n')} }; globalThis.Subject=Subject`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
   }).outputText
-  const context = vm.createContext({ console: { log() {} }, Set })
+  const context = vm.createContext({ console: { log() {} }, Set, sourceAllowsAccount })
   vm.runInContext(compiled, context)
   const server = new context.Subject()
   server.config = { maxRetries: 5, enableMultiAccount: true }

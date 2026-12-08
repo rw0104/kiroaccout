@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom'
 import { useState, useEffect } from 'react'
-import { X, RefreshCw, User, CreditCard, Key, Cpu, Loader2, FileText, Image, Hash, Brain, Database } from 'lucide-react'
+import { X, RefreshCw, User, CreditCard, Key, Cpu, Loader2, FileText, Image, Hash, Brain, Database, BarChart3 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
@@ -13,7 +13,11 @@ import { AddOnCredits } from './AddOnCredits'
 import { ModelPricing } from '../ModelPricing'
 import { ModelConsentStatus } from '../ModelConsentStatus'
 import { ModelFallbackPreferences } from './ModelFallbackPreferences'
+import { UsageHistoryDialog } from './UsageHistoryDialog'
+import { OfficialAccountKeysDialog } from './OfficialAccountKeysDialog'
+import { AccountPortalButton } from './AccountPortalButton'
 import { mergeSourceAccountNames } from '../../../../shared/accountSearch'
+import { formatAccountDisplayLabel } from '../../../../shared/accountPrivacy'
 
 import type { AccountModelInfo } from '../../../../shared/modelCatalog'
 
@@ -23,14 +27,6 @@ interface AccountDetailDialogProps {
   account: Account | null
   onRefresh?: () => void
   isRefreshing?: boolean
-}
-
-// 获取账户显示名称：昵称优先，无则邮箱，无邮箱则 userId
-function getDisplayName(account: Account): string {
-  if (account.nickname) return account.nickname
-  if (account.email) return account.email
-  if (account.userId) return account.userId
-  return 'Unknown'
 }
 
 // 格式化日期
@@ -69,9 +65,13 @@ export function AccountDetailDialog({
   const [models, setModels] = useState<AccountModelInfo[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState<string | null>(null)
-  const { maskEmail, maskNickname, privacyMode, usagePrecision } = useAccountsStore()
+  const [showUsageHistory, setShowUsageHistory] = useState(false)
+  const [showOfficialKeys, setShowOfficialKeys] = useState(false)
+  const { maskEmail, maskNickname, maskPrivateValue, privacyMode, privacyFields, usagePrecision } = useAccountsStore()
   const { t } = useTranslation()
   const isEn = t('common.unknown') === 'Unknown'
+
+  useEffect(() => { setShowUsageHistory(false); setShowOfficialKeys(false) }, [open, account?.id])
 
   // 获取账户可用模型
   useEffect(() => {
@@ -92,7 +92,7 @@ export function AccountDetailDialog({
         .then(result => {
           if (cancelled) return
           if (result.success) {
-            setModels(result.models)
+            setModels(Array.isArray(result.models) ? result.models : [])
           } else {
             setModelsError(result.error || 'Failed to fetch models')
           }
@@ -137,7 +137,7 @@ export function AccountDetailDialog({
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2 mb-1.5">
-                <span className="font-bold text-lg text-foreground truncate" title={account.email || getDisplayName(account)}>{account.email ? maskEmail(account.email) : getDisplayName(account)}</span>
+                <span className="font-bold text-lg text-foreground truncate" title={account.email ? maskEmail(account.email) : maskPrivateValue('userId', account.userId)}>{account.email ? maskEmail(account.email) : maskPrivateValue('userId', account.userId)}</span>
                 <Badge className={cn(getSubscriptionColor(subscription.type, subscription.title, subscription.rawType), "hover:opacity-90 text-white shadow-md flex-shrink-0 px-2.5")}>
                   {subscription.title || subscription.type}
                 </Badge>
@@ -165,12 +165,23 @@ export function AccountDetailDialog({
                 </div>
                 {isEn ? 'Quota Overview' : '配额总览'}
               </h3>
-              {onRefresh && (
-                <Button variant="outline" size="sm" onClick={onRefresh} disabled={isRefreshing} className="h-8 rounded-lg">
-                  <RefreshCw className={cn("h-3.5 w-3.5 mr-1.5", isRefreshing && "animate-spin")} />
-                  {isEn ? 'Refresh' : '刷新数据'}
+              <div className="flex items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => setShowOfficialKeys(true)} className="h-8 rounded-lg">
+                  <Key className="h-3.5 w-3.5 mr-1.5" />
+                  {isEn ? 'Official API Keys' : '官方Key'}
                 </Button>
-              )}
+                <AccountPortalButton accountId={account.id} isEn={isEn} />
+                <Button variant="outline" size="sm" onClick={() => setShowUsageHistory(true)} className="h-8 rounded-lg">
+                  <BarChart3 className="h-3.5 w-3.5 mr-1.5" />
+                  {isEn ? 'History' : '额度历史'}
+                </Button>
+                {onRefresh && (
+                  <Button variant="outline" size="sm" onClick={onRefresh} disabled={isRefreshing} className="h-8 rounded-lg">
+                    <RefreshCw className={cn("h-3.5 w-3.5 mr-1.5", isRefreshing && "animate-spin")} />
+                    {isEn ? 'Refresh' : '刷新数据'}
+                  </Button>
+                )}
+              </div>
             </div>
 
             <div className="bg-gradient-to-br from-primary/[0.04] via-transparent to-primary/[0.04] border border-primary/15 rounded-2xl p-5 space-y-5 shadow-sm">
@@ -294,12 +305,12 @@ export function AccountDetailDialog({
                <div className="bg-gradient-to-br from-primary/[0.04] to-transparent border border-primary/15 rounded-2xl p-5 space-y-4 shadow-sm">
                  <div className="space-y-1">
                    <label className="text-xs font-medium text-muted-foreground">{isEn ? 'Email/ID' : '邮箱/ID'}</label>
-                   <div className="text-sm font-mono break-all select-all">{account.email ? maskEmail(account.email) : getDisplayName(account)}</div>
+                   <div className="text-sm font-mono break-all select-all">{account.email ? maskEmail(account.email) : maskPrivateValue('userId', account.userId)}</div>
                  </div>
                  <div className="grid grid-cols-2 gap-4">
                    <div className="space-y-1 min-w-0">
                       <label className="text-xs font-medium text-muted-foreground">{isEn ? 'Nickname' : '账号别名'}</label>
-                      <div className="text-sm font-medium truncate" title={account.nickname || '-'}>{maskNickname(account.nickname) || '-'}</div>
+                      <div className="text-sm font-medium truncate" title={maskNickname(account.nickname) || '-'}>{maskNickname(account.nickname) || '-'}</div>
                    </div>
                    <div className="space-y-1">
                       <label className="text-xs font-medium text-muted-foreground">{isEn ? 'Provider' : '身份提供商'}</label>
@@ -308,14 +319,19 @@ export function AccountDetailDialog({
                  </div>
                  <div className="space-y-1">
                     <label className="text-xs font-medium text-muted-foreground">{t('accounts.originalAccount')}</label>
-                    <div className="text-sm font-mono break-all whitespace-pre-wrap select-all">{privacyMode ? '********' : (mergeSourceAccountNames(account.sourceAccountNames).join('\n') || '-')}</div>
+                    <div className="text-sm font-mono break-all whitespace-pre-wrap select-all">{maskPrivateValue('sourceAccountNames', mergeSourceAccountNames(account.sourceAccountNames).join('\n')) || '-'}</div>
                  </div>
                  <div className="space-y-1">
                     <label className="text-xs font-medium text-muted-foreground">{isEn ? 'User ID' : '用户 ID'}</label>
-                    <div className="text-xs font-mono break-all bg-primary/[0.06] px-3 py-2 rounded-lg border border-primary/15 select-all text-foreground/80">{privacyMode ? '********' : (account.userId || '-')}</div>
+                    <div className="text-xs font-mono break-all bg-primary/[0.06] px-3 py-2 rounded-lg border border-primary/15 select-all text-foreground/80">{maskPrivateValue('userId', account.userId) || '-'}</div>
                  </div>
+                 {account.notes && <div className="space-y-1"><label className="text-xs font-medium text-muted-foreground">{isEn ? 'Notes' : '备注'}</label><div className="whitespace-pre-wrap break-words text-sm">{maskPrivateValue('notes', account.notes)}</div></div>}
                  {/* 代理绑定（B4） */}
-                 <ProxyBindingSection accountId={account.id} accountEmail={account.email || ''} isEn={isEn} />
+                 <ProxyBindingSection
+                   accountId={account.id}
+                   accountEmail={formatAccountDisplayLabel(account, privacyMode, privacyFields, isEn ? 'Unknown' : '未知')}
+                   isEn={isEn}
+                 />
                </div>
              </section>
 
@@ -455,6 +471,8 @@ export function AccountDetailDialog({
           </section>
         </div>
       </div>
+      {showUsageHistory && <UsageHistoryDialog open={showUsageHistory} onOpenChange={setShowUsageHistory} accountId={account.id} />}
+      {showOfficialKeys && <OfficialAccountKeysDialog open={showOfficialKeys} accountId={account.id} onClose={() => setShowOfficialKeys(false)} />}
     </div>,
     document.body
   )

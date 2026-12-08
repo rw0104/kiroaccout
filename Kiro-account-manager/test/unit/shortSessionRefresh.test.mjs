@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
+import { sourceAllowsAccount, syncOfficialKeyPool } from '../../src/main/proxy/officialKeyPool.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const quiet = { log() {}, warn() {}, error() {} }
@@ -12,14 +13,14 @@ const { upstreamHttpStatus, isCredentialRejection } = poolContext.exports
 const source = readFileSync(new URL('../../src/main/proxy/proxyServer.ts', import.meta.url), 'utf8')
 const tree = ts.createSourceFile('server.ts', source, ts.ScriptTarget.Latest, true)
 const declaration = tree.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'ProxyServer')
-const names = ['isTokenExpiringSoon', 'refreshToken', 'doRefreshToken', 'sameRefreshGeneration', 'isAccessTokenUsable', 'getRefreshSchedule', 'rememberRefreshSchedule', 'canRetainAccessToken', 'acceptRefreshResult', 'getAvailableAccount', 'getAllowedAccountIds', 'isAccountAllowed', 'getScopedNextAccount', 'callWithRetry', 'abortable']
+const names = ['isTokenExpiringSoon', 'refreshToken', 'doRefreshToken', 'sameRefreshGeneration', 'isAccessTokenUsable', 'getRefreshSchedule', 'rememberRefreshSchedule', 'canRetainAccessToken', 'acceptRefreshResult', 'getAvailableAccount', 'getAllowedAccountIds', 'isAccountAllowed', 'getScopedNextAccount', 'callWithRetry', 'abortable', 'synchronizeOfficialKeys', 'multipleUpstreamsEnabled']
 const members = declaration.members.filter(node => names.includes(node.name?.getText(tree))).map(node => node.getText(tree)).join('\n')
 const compiled = ts.transpileModule(`class Subject { ${members} }; globalThis.Subject = Subject`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
 
 function harness(refresh, remainingSeconds = 120, random = () => 0) {
   let now = 1_800_000_000_000
   const DateClock = class extends Date { static now() { return now } }
-  const context = vm.createContext({ Date: DateClock, Math: { floor: Math.floor, min: Math.min, random }, upstreamHttpStatus, isCredentialRejection, console: quiet, Set, Map, ErrorType: { RECOVERABLE: 'recoverable' } })
+  const context = vm.createContext({ Date: DateClock, Math: { floor: Math.floor, min: Math.min, random }, upstreamHttpStatus, isCredentialRejection, sourceAllowsAccount, syncOfficialKeyPool, console: quiet, Set, Map, ErrorType: { RECOVERABLE: 'recoverable' } })
   vm.runInContext(compiled, context)
   const server = new context.Subject()
   const accounts = new Map([['A', { id: 'A', accessToken: 'SYNTHETIC_ACCESS', refreshToken: 'SYNTHETIC_REFRESH', expiresAt: now + remainingSeconds * 1000, isAvailable: true }]])
@@ -46,6 +47,15 @@ function harness(refresh, remainingSeconds = 120, random = () => 0) {
   server.detectSuspendedError = () => undefined
   return { server, accounts, updates, get calls() { return calls }, now: () => now, advance: milliseconds => { now += milliseconds } }
 }
+
+test('official API Keys never enter proactive or forced OAuth refresh', async () => {
+  const h = harness(async () => { throw new Error('OAuth refresh must not run') })
+  const key = { id: 'K', accessToken: 'ksk_SYNTHETIC_NOT_REAL', authMethod: 'api_key', expiresAt: 1, isAvailable: true }
+  h.accounts.set('K', key)
+  assert.equal(h.server.isTokenExpiringSoon(key), false)
+  assert.equal(await h.server.refreshToken(key, undefined, true), false)
+  assert.equal(h.calls, 0)
+})
 
 test('actual proxy selection retains a usable token after a classified temporary pre-refresh failure', async () => {
   for (const failureKind of ['temporary', 'uncertain']) {

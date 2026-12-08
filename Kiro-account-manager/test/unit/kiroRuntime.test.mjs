@@ -38,6 +38,20 @@ const run = async (body, over = {}) => {
   return { chunks, errors, completions, calls }
 }
 
+test('provider-confirmed usage survives a later stream exception without estimating unfinished usage', async () => {
+  const result = await run(streamOf([
+    frame('metadataEvent', { tokenUsage: { uncachedInputTokens: 7, outputTokens: 2 } }),
+    frame('meteringEvent', { usage: 0.5 }),
+    frame('internalServerException', { message: 'SYNTHETIC_SECRET' }, 'exception')
+  ]))
+  assert.equal(result.completions.length, 0); assert.equal(result.errors.length, 1)
+  assert.equal(result.errors[0].partialUsage.credits, 0.5)
+  assert.equal(result.errors[0].partialUsage.inputTokens, 7)
+  assert.equal(result.errors[0].partialUsage.outputTokens, 2)
+  assert.equal(result.errors[0].retryable, false)
+  assert.equal(JSON.stringify(result.errors).includes('SYNTHETIC_SECRET'), false)
+})
+
 test('actual current SDK wire uses Runtime JSON-RPC, canonical TokenType and body agentMode', () => {
   const original = payload()
   const request = buildRuntimeRequest(account(), original, { agentMode: 'spec' })

@@ -17,7 +17,8 @@ import { cn } from '@/lib/utils'
 import { useAccountsStore } from '@/store/accounts'
 import { useTranslation } from '@/hooks/useTranslation'
 import type { Account } from '@/types/account'
-import { createAccountExport } from '../../../../shared/accountExport'
+import { createAccountExport, createAccountExportArchive } from '../../../../shared/accountExport'
+import { ACCOUNT_EXPORT_FIELDS, defaultExportFields, type AccountExportField } from '../../../../shared/accountTextTransfer'
 import type { AccountExportFormat, AccountExportScope } from '../../../../shared/accountExport'
 
 interface ExportDialogProps {
@@ -41,6 +42,16 @@ export function ExportDialog({
   const [copiedCount, setCopiedCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [packaging, setPackaging] = useState<'file' | 'zip' | 'split'>('file')
+  const [fieldConfig, setFieldConfig] = useState<Record<string, AccountExportField[]>>(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem('account-export-fields') || '{}')
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {}
+      return Object.fromEntries(Object.entries(saved).filter(([, value]) => Array.isArray(value)).map(([key, value]) =>
+        [key, (value as unknown[]).filter((item): item is AccountExportField => ACCOUNT_EXPORT_FIELDS.some(field => field.id === item))]))
+    } catch { return {} }
+  })
+  const draggingField = useRef<AccountExportField | null>(null)
   const inFlight = useRef(false)
   const allAccounts = useAccountsStore((state) => state.accounts)
   const groups = useAccountsStore((state) => state.groups)
@@ -62,6 +73,21 @@ export function ExportDialog({
 
   if (!open) return null
 
+  const customizable = ['csv', 'txt', 'kami', 'clipboard'].includes(selectedFormat)
+  const fields = fieldConfig[selectedFormat] ?? defaultExportFields(selectedFormat)
+  const updateFields = (next: AccountExportField[]): void => {
+    const config = { ...fieldConfig, [selectedFormat]: next }
+    setFieldConfig(config)
+    try { localStorage.setItem('account-export-fields', JSON.stringify(config)) } catch { /* Session selection remains usable. */ }
+    setCopied(false)
+  }
+  const moveField = (id: AccountExportField, before: AccountExportField): void => {
+    if (id === before) return
+    const next = fields.filter(field => field !== id)
+    next.splice(next.indexOf(before), 0, id)
+    updateFields(next)
+  }
+
   const selectedIds = hasSelection ? accounts.map((account) => account.id) : []
   const selectionMismatch = scope === 'selected' && selectedCount !== new Set(selectedIds).size
   const result = createAccountExport({
@@ -72,6 +98,7 @@ export function ExportDialog({
     scope,
     format: selectedFormat,
     includeCredentials,
+    ...(customizable ? { fields } : {}),
     appVersion
   })
   const validationError = selectionMismatch
@@ -132,7 +159,14 @@ export function ExportDialog({
         setCopiedCount(result.count)
         setCopied(true)
       } else {
-        const success = await window.api.exportToFile(result.content, result.filename)
+        let success: boolean
+        if (packaging === 'file') success = await window.api.exportToFile(result.content, result.filename)
+        else {
+          const archive = createAccountExportArchive({ accounts: [...allAccounts.values()], groups: [...groups.values()], tags: [...tags.values()],
+            selectedIds, scope, format: selectedFormat, includeCredentials, appVersion, ...(customizable ? { fields } : {}) }, packaging === 'split')
+          if (!archive.ok) { setError(archive.message); return }
+          success = await window.api.exportBinaryFile(archive.bytes, archive.filename)
+        }
         if (success) {
           alert(isEn ? `Exported ${result.count} accounts` : `已导出 ${result.count} 个账户`)
           onClose()
@@ -308,6 +342,41 @@ export function ExportDialog({
             })}
           </fieldset>
 
+          {customizable && <fieldset disabled={busy} className="space-y-2 border rounded-lg p-3">
+            <legend className="text-sm px-1">{isEn ? 'Fields — drag to reorder' : '导出字段（拖动排序，也可用箭头）'}</legend>
+            <div className="flex flex-wrap gap-2">
+              {fields.map((id, index) => {
+                const field = ACCOUNT_EXPORT_FIELDS.find(item => item.id === id)!
+                return <div key={id} draggable onDragStart={() => { draggingField.current = id }} onDragOver={event => event.preventDefault()}
+                  onDrop={() => { if (draggingField.current) moveField(draggingField.current, id); draggingField.current = null }}
+                  className={cn('flex items-center gap-1 rounded border px-2 py-1 text-xs', field.secret && !includeCredentials && 'opacity-40')}>
+                  <span>{isEn ? field.id : field.label}</span>
+                  <button type="button" aria-label={`${field.label} ${isEn ? 'move left' : '前移'}`} disabled={index === 0} onClick={() => moveField(id, fields[index - 1])}>←</button>
+                  <button type="button" aria-label={`${field.label} ${isEn ? 'remove' : '移除'}`} onClick={() => updateFields(fields.filter(item => item !== id))}>×</button>
+                </div>
+              })}
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              {ACCOUNT_EXPORT_FIELDS.map(field => <label key={field.id} className="text-xs flex gap-1 items-center">
+                <input type="checkbox" checked={fields.includes(field.id)} onChange={event => updateFields(event.target.checked ? [...fields, field.id] : fields.filter(id => id !== field.id))} />
+                {isEn ? field.id : field.label}
+              </label>)}
+            </div>
+            <p className="text-xs text-muted-foreground">{isEn ? 'Sensitive fields require the credentials switch. Client ID/Secret follow the login method when credentials are included.' : '敏感字段受“包含登录凭证”开关控制；包含凭证时，Client ID/Secret 自动跟随登录方式。'}</p>
+            <button type="button" className="text-xs text-primary" onClick={() => updateFields(defaultExportFields(selectedFormat))}>{isEn ? 'Reset fields' : '恢复默认字段'}</button>
+          </fieldset>}
+          {selectedFormat !== 'clipboard' && <label className="flex items-center gap-3 text-sm">
+            {isEn ? 'Package' : '文件组织'}
+            <select className="border rounded px-2 py-1 bg-background" value={packaging} disabled={busy} onChange={event => setPackaging(event.target.value as typeof packaging)}>
+              <option value="file">{isEn ? 'Single file' : '单个文件'}</option>
+              <option value="zip">{isEn ? 'ZIP archive' : 'ZIP 压缩包'}</option>
+              <option value="split">{isEn ? 'One file per account + all (ZIP)' : '逐账户独立文件 + all 汇总（ZIP）'}</option>
+            </select>
+          </label>}
+
+          {selectedFormat === 'csv' && <p className="text-xs text-muted-foreground">
+            {isEn ? 'CSV protects formula-like text with an apostrophe. Importing this CSV restores that text.' : 'CSV 会为可能被表格当作公式的文本加单引号保护，回导时还原。'}
+          </p>}
           {selectedFormat === 'oidc' && (
             <p className="text-xs text-muted-foreground">
               {includeCredentials

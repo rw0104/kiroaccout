@@ -10,9 +10,11 @@ import { EditAccountDialog } from './EditAccountDialog'
 import { GroupManageDialog } from './GroupManageDialog'
 import { TagManageDialog } from './TagManageDialog'
 import { ExportDialog } from './ExportDialog'
+import { AccountTrashDialog } from './AccountTrashDialog'
 import { Button } from '../ui'
 import type { Account } from '@/types/account'
 import { parseAccountImportText } from '../../../../shared/accountImport'
+import { accountFileImportText } from '../../../../shared/accountTextTransfer'
 import { formatImportOutcome } from '../../utils/accountImport'
 import { ArrowLeft, Loader2, Users } from 'lucide-react'
 
@@ -42,11 +44,12 @@ export function AccountManager({ onBack }: AccountManagerProps): React.ReactNode
   const [showGroupDialog, setShowGroupDialog] = useState(false)
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showExportDialog, setShowExportDialog] = useState(false)
+  const [showTrashDialog, setShowTrashDialog] = useState(false)
   const [isFilterExpanded, setIsFilterExpanded] = useState(false)
   // 视图模式：grid（卡片，默认）/ list（紧凑列表），持久化到 localStorage
   const [viewMode, setViewMode] = useState<AccountViewMode>(() => {
     const saved = localStorage.getItem('accounts_viewMode')
-    return saved === 'list' ? 'list' : 'grid'
+    return saved === 'list' || saved === 'compact' ? saved : 'grid'
   })
   useEffect(() => {
     localStorage.setItem('accounts_viewMode', viewMode)
@@ -68,67 +71,29 @@ export function AccountManager({ onBack }: AccountManagerProps): React.ReactNode
     setShowExportDialog(true)
   }
 
-  // 解析 CSV 行（处理引号和逗号）
-  const parseCSVLine = (line: string): string[] => {
-    const result: string[] = []
-    let current = ''
-    let inQuotes = false
-    
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i]
-      if (char === '"') {
-        if (inQuotes && line[i + 1] === '"') {
-          current += '"'
-          i++
-        } else {
-          inQuotes = !inQuotes
-        }
-      } else if (char === ',' && !inQuotes) {
-        result.push(current.trim())
-        current = ''
-      } else {
-        current += char
-      }
-    }
-    result.push(current.trim())
-    return result
-  }
-
   const importInFlight = useRef(false)
 
-  // 导入
+  // Parse and report each selected file independently; every format uses the shared identity rules.
   const handleImport = async (): Promise<void> => {
     if (importInFlight.current) return
     importInFlight.current = true
     try {
-      const fileData = await window.api.importFromFile()
-      if (!fileData) return
+      const files = await window.api.importFromFiles()
+      if (!files?.length) return
       const currentGroupId = groups.has(activeGroupTab) ? activeGroupTab : undefined
-      const { content, format } = fileData
-      let input = content
-      if (format === 'csv') {
-        const rows = content.replace(/^\uFEFF/, '').split(/\r?\n/).filter(line => line.trim())
-        if (rows.length < 2) { alert('CSV 文件为空或只有标题行'); return }
-        input = JSON.stringify(rows.slice(1).map(line => {
-          const cols = parseCSVLine(line)
-          return { email: cols[0], nickname: cols[1], provider: cols[2] || undefined,
-            refreshToken: cols[3], clientId: cols[4], clientSecret: cols[5], region: cols[6] || 'us-east-1' }
-        }))
-      } else if (format === 'txt') {
-        const lines = content.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith('#'))
-        const structured = /^[\s\uFEFF]*[\[{]/.test(content)
-        const card = lines.some(line => line.includes('----') || line.includes('\t') || /\S\s{2,}\S/.test(line))
-        if (!structured && !card) {
-          input = JSON.stringify(lines.map(line => {
-            const parts = (line.includes('|') ? line.split('|') : parseCSVLine(line)).map(value => value.trim())
-            return { email: parts[0], refreshToken: parts[1], nickname: parts[2], provider: parts[3] || undefined }
-          }))
+      const reports: string[] = []
+      for (const file of files) {
+        if (file.error || file.content === undefined) { reports.push(`${file.name}: ${file.error || '无法读取文件'}`); continue }
+        try {
+          const plan = parseAccountImportText(accountFileImportText(file.content, file.format))
+          if (!plan.ok) { reports.push(`${file.name}: ${plan.error?.message || '无法识别账户格式'}`); continue }
+          const result = await importAccountPlan(plan, currentGroupId)
+          reports.push(`${file.name}: ${formatImportOutcome(result)}`)
+        } catch {
+          reports.push(`${file.name}: 导入未完成，请检查字段格式和账户状态；其他文件继续处理`)
         }
-      } else if (format !== 'json') { alert('不支持的文件格式'); return }
-      const plan = parseAccountImportText(input)
-      if (!plan.ok) { alert(plan.error?.message || '无法识别账户格式'); return }
-      const result = await importAccountPlan(plan, currentGroupId)
-      alert(formatImportOutcome(result))
+      }
+      alert(reports.join('\n\n'))
     } catch {
       alert('导入失败，请检查文件或网络状态')
     } finally { importInFlight.current = false }
@@ -175,6 +140,7 @@ export function AccountManager({ onBack }: AccountManagerProps): React.ReactNode
               <Users className="h-5 w-5 text-primary" />
             </div>
             <h1 className="text-lg font-semibold text-primary">{isEn ? 'Accounts' : '账户管理'}</h1>
+            <Button size="sm" variant="ghost" onClick={() => setShowTrashDialog(true)}>{isEn ? 'Recycle bin' : '回收站'}</Button>
           </div>
         </div>
         
@@ -196,8 +162,9 @@ export function AccountManager({ onBack }: AccountManagerProps): React.ReactNode
       <div className="flex-1 overflow-hidden flex flex-col px-3 py-3 gap-3">
         {/* 账号列表（卡片 或 紧凑列表） */}
         <div className="flex-1 overflow-hidden">
-          {viewMode === 'grid' ? (
+          {viewMode !== 'list' ? (
             <AccountGrid
+              compact={viewMode === 'compact'}
               onAddAccount={() => setShowAddDialog(true)}
               onEditAccount={handleEditAccount}
             />
@@ -211,6 +178,7 @@ export function AccountManager({ onBack }: AccountManagerProps): React.ReactNode
       </div>
 
       {/* 添加账号对话框 */}
+      {showTrashDialog && <AccountTrashDialog onClose={() => setShowTrashDialog(false)} />}
       <AddAccountDialog
         isOpen={showAddDialog}
         onClose={() => setShowAddDialog(false)}

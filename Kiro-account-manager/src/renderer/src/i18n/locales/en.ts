@@ -44,6 +44,7 @@ const en = {
   nav: {
     home: 'Home',
     accounts: 'Accounts',
+    officialKeys: 'Official API Keys',
     machineId: 'Machine ID',
     kiroSettings: 'Kiro Settings',
     kiroInstances: 'Kiro Instances',

@@ -15,9 +15,14 @@ import type {
   ProxyConfig,
   ProxyStats,
   ProxyAccount,
+  KiroUsage,
   TokenRefreshCallback
 } from './types'
 import { AccountPool, ErrorType, classifyError, upstreamHttpStatus, isCredentialRejection } from './accountPool'
+import { sourceAllowsAccount, syncOfficialKeyPool, validateUpstreamOptions } from './officialKeyPool'
+import { KiroRuntimeError } from './kiroRuntime'
+import type { OfficialKeyUpstream } from '../../shared/officialApiKeys'
+import { retainProxyUsage, boundGlobalProxyHistory } from '../../shared/proxyUsageHistory'
 import { RequestAdmission, RequestAdmissionError, requiresRequestAdmission } from './requestAdmission'
 import { downloadRemoteImageDataUrl } from './remoteImage'
 import { callKiroApiStream, callKiroApi, fetchKiroModels, mapModelId, setModelContextWindow, cleanupConversationCache, clearAllCaches, type KiroModel } from './kiroApi'
@@ -253,8 +258,11 @@ class BodyTooLargeError extends Error {
 
 export class ProxyServer {
   private server: http.Server | https.Server | null = null
+  private activeTlsCertificate: string | undefined
   private fallbackServer: http.Server | null = null  // HTTPS 启用时同时监听 HTTP（可选）
   private accountPool: AccountPool
+  private officialKeyProvider?: () => readonly OfficialKeyUpstream[]
+  private readonly partialUsageRecorded = new WeakSet<Error>()
   private config: ProxyConfig
   private stats: ProxyStats
   private sessionStats: { totalRequests: number; successRequests: number; failedRequests: number; startTime: number }
@@ -327,6 +335,7 @@ export class ProxyServer {
   }
 
   constructor(config: Partial<ProxyConfig> = {}, events: ProxyServerEvents = {}) {
+    validateUpstreamOptions(config)
     this.config = {
       enabled: false,
       port: 5580,
@@ -559,6 +568,7 @@ export class ProxyServer {
       }
     }
 
+    this.activeTlsCertificate = cert
     return { cert, key }
   }
 
@@ -650,6 +660,7 @@ export class ProxyServer {
   // P2-18 检测到 port/host/tls 变更时，标记 needsRestart=true，UI 可读取并提示
   private _needsRestart = false
   updateConfig(config: Partial<ProxyConfig>): void {
+    validateUpstreamOptions(config)
     // 标记需要重启的字段
     const restartTriggerFields: Array<keyof ProxyConfig> = ['port', 'host', 'tls', 'fallbackPort']
     const willRestart = restartTriggerFields.some(k => k in config && JSON.stringify(this.config[k]) !== JSON.stringify(config[k]))
@@ -659,6 +670,10 @@ export class ProxyServer {
     }
     this.appendAuditLog('config_changed', { fields: Object.keys(config), needsRestart: willRestart })
     this.config = { ...this.config, ...config, preferredEndpoint: 'runtime' }
+    if (config.apiKeyUsageHistoryLimit !== undefined || config.apiKeyUsageRetentionDays !== undefined) {
+      for (const key of this.config.apiKeys ?? []) key.usageHistory = retainProxyUsage(key.usageHistory ?? [], this.config)
+      boundGlobalProxyHistory(this.config.apiKeys ?? [])
+    }
     this.requestAdmission.configure(this.config.maxConcurrent)
     // 同步账号选择策略到 accountPool
     if (config.accountSelectionStrategy !== undefined) {
@@ -765,7 +780,7 @@ export class ProxyServer {
     this.validateOpenAICacheControls(request)
 
     if (this.config.disableTools || request.tool_choice === 'none') {
-      return { ...request, tools: undefined, tool_choice: undefined }
+      return { ...request, tools: undefined, tool_choice: undefined, kiro_context: { ...request.kiro_context, hostedSearchDisabled: true } }
     }
 
     if (request.tool_choice && typeof request.tool_choice === 'object' && request.tool_choice.type === 'function' && !request.tool_choice.function?.name) {
@@ -779,7 +794,8 @@ export class ProxyServer {
       }
       return {
         ...request,
-        tools: request.tools?.filter(tool => tool.function.name === selectedToolName)
+        tools: request.tools?.filter(tool => tool.function.name === selectedToolName),
+        kiro_context: { ...request.kiro_context, hostedSearchDisabled: true }
       }
     }
 
@@ -790,7 +806,7 @@ export class ProxyServer {
     this.validateClaudeCacheControls(request)
 
     if (this.config.disableTools || request.tool_choice?.type === 'none') {
-      return { ...request, tools: undefined, tool_choice: undefined }
+      return { ...request, tools: undefined, tool_choice: undefined, kiro_context: { ...request.kiro_context, hostedSearchDisabled: true } }
     }
 
     if (request.tool_choice?.type === 'tool' && !request.tool_choice.name) {
@@ -804,7 +820,8 @@ export class ProxyServer {
       }
       return {
         ...request,
-        tools: request.tools?.filter(tool => tool.name === selectedToolName)
+        tools: request.tools?.filter(tool => tool.name === selectedToolName),
+        kiro_context: { ...request.kiro_context, hostedSearchDisabled: true }
       }
     }
 
@@ -837,6 +854,16 @@ export class ProxyServer {
   getAccountPool(): AccountPool {
     return this.accountPool
   }
+
+  setOfficialKeyProvider(provider: () => readonly OfficialKeyUpstream[]): void {
+    this.officialKeyProvider = provider
+    this.synchronizeOfficialKeys()
+  }
+  /** Called at admission as well as after library edits; existing OAuth sync can clear the pool. */
+  synchronizeOfficialKeys(): void {
+    if (this.officialKeyProvider) syncOfficialKeyPool(this.accountPool, this.officialKeyProvider())
+  }
+  private multipleUpstreamsEnabled(): boolean { return this.config.upstreamSource === 'apiKey' || this.config.enableMultiAccount }
 
   // 设置初始累计 credits（用于从持久化存储恢复）
   setTotalCredits(credits: number): void {
@@ -916,6 +943,15 @@ export class ProxyServer {
   // 是否运行中
   isRunning(): boolean {
     return this.server !== null
+  }
+
+  /** Main-process-only diagnostic binding; pending settings must not redirect a local test. */
+  getLocalEndpointBinding(): { host: string; port: number; tls: boolean; certificate?: string } | undefined {
+    if (!this.server?.listening) return undefined
+    const address = this.server.address()
+    if (!address || typeof address === 'string') return undefined
+    const tls = this.server instanceof https.Server
+    return { host: address.address, port: address.port, tls, certificate: tls ? this.activeTlsCertificate : undefined }
   }
 
   private getAbortError(signal?: AbortSignal): Error {
@@ -1116,6 +1152,7 @@ export class ProxyServer {
 
   // 检查 Token 是否需要刷新
   private isTokenExpiringSoon(account: ProxyAccount): boolean {
+    if (account.authMethod === 'api_key') return false
     const schedule = this.getRefreshSchedule(account)
     if (schedule?.accessRejected) return true
     if (account.expiresAt === undefined) return false
@@ -1187,6 +1224,7 @@ export class ProxyServer {
 
   // 刷新 Token
   private async refreshToken(account: ProxyAccount, signal?: AbortSignal, force = false): Promise<boolean> {
+    if (account.authMethod === 'api_key') return false
     this.throwIfAborted(signal)
     const current = this.accountPool.getAccount(account.id)
     if (!current || current.isAvailable === false || this.accountPool.isSuspended(current)) return false
@@ -1313,12 +1351,13 @@ export class ProxyServer {
 
   /** Apply the same intersection to initial selection, affinity, refresh and retries. */
   private isAccountAllowed(account: ProxyAccount, apiKeyId?: string, allowedIds = this.getAllowedAccountIds(apiKeyId)): boolean {
+    if (!sourceAllowsAccount(this.config, account)) return false
     if (apiKeyId && !this.config.apiKeys?.some(key => key.id === apiKeyId && key.enabled)) return false
     if (allowedIds && !allowedIds.has(account.id)) return false
     const groupId = account.groupId || '__ungrouped__'
     const keyGroups = apiKeyId ? this.config.apiKeyGroupBindings?.[apiKeyId] : undefined
     if (keyGroups?.length && !keyGroups.includes(groupId)) return false
-    if (this.config.multiAccountSelectionMode === 'groups' && !this.config.multiAccountGroupIds?.includes(groupId)) return false
+    if (account.authMethod !== 'api_key' && this.config.multiAccountSelectionMode === 'groups' && !this.config.multiAccountGroupIds?.includes(groupId)) return false
     return true
   }
 
@@ -1338,16 +1377,19 @@ export class ProxyServer {
   // P2-21 apiKeyId：用于过滤 API Key 允许使用的账号子集
   private async getAvailableAccount(signal?: AbortSignal, sessionHint?: string, apiKeyId?: string): Promise<ProxyAccount | null> {
     this.throwIfAborted(signal)
+    this.synchronizeOfficialKeys()
     // 如果 pool 为空，触发懒加载回调尝试同步账号（冷启动场景）
-    if (this.accountPool.size === 0 && this.events.onPoolEmpty) {
+    if (this.config.upstreamSource !== 'apiKey' && !this.accountPool.getAllAccounts().some(account => account.authMethod !== 'api_key') && this.events.onPoolEmpty) {
       console.log('[ProxyServer] Account pool empty, triggering lazy sync...')
       await this.abortable(this.events.onPoolEmpty(), signal)
     }
     this.throwIfAborted(signal)
 
+    this.synchronizeOfficialKeys()
+
     const excluded = new Set<string>()
     let account: ProxyAccount | null = null
-    if (!this.config.enableMultiAccount && this.config.selectedAccountIds?.length) {
+    if (this.config.upstreamSource !== 'apiKey' && !this.config.enableMultiAccount && this.config.selectedAccountIds?.length) {
       account = this.accountPool.getAccount(this.config.selectedAccountIds[0])
       // An explicit single-account selection never grants access outside this Key's scope.
       if (account && !this.isAccountAllowed(account, apiKeyId)) return null
@@ -1381,7 +1423,7 @@ export class ProxyServer {
           return current
         }
       }
-      if (!this.config.enableMultiAccount) return null
+      if (!this.multipleUpstreamsEnabled()) return null
       account = this.getScopedNextAccount(excluded, apiKeyId)
     }
     return null
@@ -1389,6 +1431,7 @@ export class ProxyServer {
 
   // 同步 K-Proxy 设备 ID（根据账号自动切换）
   private syncKProxyDeviceId(account: ProxyAccount): void {
+    if (account.authMethod === 'api_key') return
     const kproxyService = getKProxyService()
     if (!kproxyService || !kproxyService.isRunning()) {
       return // K-Proxy 未初始化或未运行
@@ -1429,7 +1472,7 @@ export class ProxyServer {
     // 本次请求累计已尝试的账号 ID，避免重试时循环命中已经失败过的账号
     const triedIds = new Set<string>([account.id])
     const switchToNextAccount = async (): Promise<ProxyAccount | null> => {
-      if (!this.config.enableMultiAccount && !this.config.autoSwitchOnQuotaExhausted) return null
+      if (!this.multipleUpstreamsEnabled() && !this.config.autoSwitchOnQuotaExhausted) return null
       const skipped = new Set(triedIds)
       let next = this.getScopedNextAccount(skipped, apiKeyId)
       while (next && !skipped.has(next.id)) {
@@ -1504,7 +1547,7 @@ export class ProxyServer {
           if (nextAccount && !triedIds.has(nextAccount.id)) {
             currentAccount = nextAccount
             triedIds.add(nextAccount.id)
-            if (!this.config.enableMultiAccount) {
+            if (!this.multipleUpstreamsEnabled()) {
               this.config.selectedAccountIds = [nextAccount.id]
               this.events.onAccountUpdate?.(nextAccount)
             }
@@ -1545,7 +1588,7 @@ export class ProxyServer {
               console.log(`[ProxyServer] Auto-switching to ${nextAccount.email || nextAccount.id.slice(0, 8)} due to quota exhausted`)
               currentAccount = nextAccount
               triedIds.add(nextAccount.id)
-              if (!this.config.enableMultiAccount) {
+              if (!this.multipleUpstreamsEnabled()) {
                 this.config.selectedAccountIds = [nextAccount.id]
                 this.events.onAccountUpdate?.(nextAccount)
               }
@@ -1759,6 +1802,28 @@ export class ProxyServer {
   }
 
   // 记录 API Key 用量
+  /** A failed/cancelled turn can still contain provider-confirmed consumption.
+   * Charge it before disconnect guards; the same terminal error is idempotent. */
+  private recordPartialRuntimeUsage(error: unknown, path: string, model?: string, apiKeyId?: string): KiroUsage | undefined {
+    if (!(error instanceof KiroRuntimeError) || !error.partialUsage || this.partialUsageRecorded.has(error)) return undefined
+    this.partialUsageRecorded.add(error)
+    const usage = error.partialUsage
+    this.stats.inputTokens += usage.inputTokens
+    this.stats.outputTokens += usage.outputTokens
+    this.stats.totalTokens += usage.inputTokens + usage.outputTokens
+    this.stats.totalCredits += usage.credits ?? 0
+    this.stats.cacheReadTokens = (this.stats.cacheReadTokens ?? 0) + (usage.cacheReadTokens ?? 0)
+    this.stats.cacheWriteTokens = (this.stats.cacheWriteTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+    this.stats.reasoningTokens = (this.stats.reasoningTokens ?? 0) + (usage.reasoningTokens ?? 0)
+    try { if (apiKeyId) this.recordApiKeyUsage(apiKeyId, usage.credits ?? 0, usage.inputTokens, usage.outputTokens, model, path) }
+    catch { console.warn('[ProxyServer] Partial usage persistence did not complete; in-memory quota retained') }
+    try {
+      this.events.onCreditsUpdate?.(this.stats.totalCredits)
+      this.events.onTokensUpdate?.(this.stats.inputTokens, this.stats.outputTokens)
+    } catch { /* Diagnostics must not alter terminal transport handling. */ }
+    return usage
+  }
+
   recordApiKeyUsage(apiKeyId: string, credits: number, inputTokens: number, outputTokens: number, model?: string, path?: string): void {
     if (!this.config.apiKeys) return
     const apiKey = this.config.apiKeys.find(k => k.id === apiKeyId)
@@ -1782,6 +1847,8 @@ export class ProxyServer {
     apiKey.usage.daily[today].credits += credits
     apiKey.usage.daily[today].inputTokens += inputTokens
     apiKey.usage.daily[today].outputTokens += outputTokens
+    const dailyCutoff = new Date(now - 365 * 86400000).toISOString().slice(0, 10)
+    for (const day of Object.keys(apiKey.usage.daily)) if (day < dailyCutoff) delete apiKey.usage.daily[day]
 
     // 更新模型统计
     if (model) {
@@ -1797,7 +1864,7 @@ export class ProxyServer {
       apiKey.usage.byModel[model].outputTokens += outputTokens
     }
 
-    // 添加用量历史记录（保留最近 100 条）
+    // Bounded detailed history; lifetime quota counters above are never reduced by retention.
     if (!apiKey.usageHistory) {
       apiKey.usageHistory = []
     }
@@ -1809,9 +1876,8 @@ export class ProxyServer {
       credits,
       path: path || 'unknown'
     })
-    if (apiKey.usageHistory.length > 100) {
-      apiKey.usageHistory = apiKey.usageHistory.slice(0, 100)
-    }
+    apiKey.usageHistory = retainProxyUsage(apiKey.usageHistory, this.config, now)
+    boundGlobalProxyHistory(this.config.apiKeys)
 
     // 触发配置保存事件
     this.events.onConfigChanged?.(this.config)
@@ -2188,6 +2254,7 @@ export class ProxyServer {
       top_p: geminiReq.generationConfig?.topP,
       max_tokens: geminiReq.generationConfig?.maxOutputTokens
     }
+    if (geminiReq.toolConfig?.functionCallingConfig?.mode === 'NONE') openaiRequest.kiro_context = { hostedSearchDisabled: true }
 
     // 复用 OpenAI 流程
     const startTime = Date.now()
@@ -2249,6 +2316,7 @@ export class ProxyServer {
               resolve()
             },
             (error) => {
+          this.recordPartialRuntimeUsage(error, path, openaiRequest.model, matchedApiKey?.id)
               if (this.isAbortError(error, signal) || this.isResponseClosed(res)) {
                 resolve()
                 return
@@ -2259,8 +2327,9 @@ export class ProxyServer {
               resolve()
             },
             signal,
-            this.config.preferredEndpoint
+            this.config.preferredEndpoint, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" }
           ).catch(error => {
+        this.recordPartialRuntimeUsage(error, path, openaiRequest.model, matchedApiKey?.id)
             if (!this.isAbortError(error, signal) && !this.isResponseClosed(res)) {
               res.write(`data: ${JSON.stringify({ error: { message: error.message } })}\n\n`)
               res.end()
@@ -2271,7 +2340,7 @@ export class ProxyServer {
         })
       } else {
         // 非流式
-        const result = await callKiroApi(account as ProxyAccount, kiroPayload, signal)
+        const result = await callKiroApi(account as ProxyAccount, kiroPayload, signal, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" })
         this.throwIfResponseClosed(res, signal)
         recordSuccess(result.usage)
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -2281,7 +2350,7 @@ export class ProxyServer {
         }))
       }
     } catch (error) {
-      this.handleApiError(res, account, error as Error, '/v1beta', modelId, startTime, signal)
+      this.handleApiError(res, account, error as Error, '/v1beta', modelId, startTime, signal, matchedApiKey?.id)
     }
   }
 
@@ -2460,7 +2529,7 @@ export class ProxyServer {
           account,
           async (acc) => {
             const retryPayload = openaiToKiro(processedRequest, acc.profileArn, toolNameRegistry, await this.getThinkingConfig(processedRequest.model, acc, signal))
-            return callKiroApi(acc, retryPayload, signal)
+            return callKiroApi(acc, retryPayload, signal, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" })
           },
           '/v1/chat/completions',
           signal,
@@ -2486,7 +2555,7 @@ export class ProxyServer {
         }
       }
     } catch (error) {
-      this.handleApiError(res, account, error as Error, '/v1/chat/completions', request.model, startTime, signal)
+      this.handleApiError(res, account, error as Error, '/v1/chat/completions', request.model, startTime, signal, matchedApiKey?.id)
     }
   }
 
@@ -2557,7 +2626,7 @@ export class ProxyServer {
           account,
           async (acc) => {
             const retryPayload = acc === account ? initialPayload : openaiToKiro(processedRequest, acc.profileArn, toolNameRegistry, await this.getThinkingConfig(processedRequest.model, acc, signal))
-            return callKiroApi(acc, retryPayload, signal)
+            return callKiroApi(acc, retryPayload, signal, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" })
           },
           '/v1/responses',
           signal,
@@ -2610,7 +2679,7 @@ export class ProxyServer {
         account,
         async (acc) => {
           const retryPayload = acc === account ? initialPayload : openaiToKiro(processedRequest, acc.profileArn, toolNameRegistry, await this.getThinkingConfig(processedRequest.model, acc, signal))
-          return callKiroApi(acc, retryPayload, signal)
+          return callKiroApi(acc, retryPayload, signal, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" })
         },
         '/v1/responses',
         signal,
@@ -2635,7 +2704,7 @@ export class ProxyServer {
         this.recordApiKeyUsage(matchedApiKey.id, result.usage.credits || 0, result.usage.inputTokens, result.usage.outputTokens, chatRequest.model, '/v1/responses')
       }
     } catch (error) {
-      this.handleApiError(res, account, error as Error, '/v1/responses', chatRequest.model, startTime, signal)
+      this.handleApiError(res, account, error as Error, '/v1/responses', chatRequest.model, startTime, signal, matchedApiKey?.id)
     }
   }
 
@@ -2764,6 +2833,7 @@ export class ProxyServer {
           resolve()
         },
         (error) => {
+          this.recordPartialRuntimeUsage(error, '/v1/chat/completions', model, matchedApiKey?.id)
           if (this.isAbortError(error, signal) || this.isResponseClosed(res)) {
             resolve()
             return
@@ -2780,8 +2850,9 @@ export class ProxyServer {
           resolve()
         },
         signal,
-        this.config.preferredEndpoint
+        this.config.preferredEndpoint, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" }
       ).catch(error => {
+        this.recordPartialRuntimeUsage(error, '/v1/chat/completions', model, matchedApiKey?.id)
         if (!this.isAbortError(error, signal) && !this.isResponseClosed(res)) {
           res.write(`data: ${JSON.stringify({ error: { message: error.message } })}\n\n`)
           res.end()
@@ -2902,7 +2973,7 @@ export class ProxyServer {
           account,
           async (acc) => {
             const retryPayload = claudeToKiro(processedRequest, acc.profileArn, toolNameRegistry, await this.getThinkingConfig(processedRequest.model, acc, signal))
-            return callKiroApi(acc, retryPayload, signal)
+            return callKiroApi(acc, retryPayload, signal, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" })
           },
           '/v1/messages',
           signal,
@@ -2934,7 +3005,7 @@ export class ProxyServer {
         }
       }
     } catch (error) {
-      this.handleApiError(res, account, error as Error, '/v1/messages', request.model, startTime, signal)
+      this.handleApiError(res, account, error as Error, '/v1/messages', request.model, startTime, signal, matchedApiKey?.id)
     }
   }
 
@@ -3184,6 +3255,7 @@ export class ProxyServer {
           resolve()
         },
         (error) => {
+          this.recordPartialRuntimeUsage(error, '/v1/messages', model, matchedApiKey?.id)
           if (this.isAbortError(error, signal) || this.isResponseClosed(res)) {
             resolve()
             return
@@ -3203,8 +3275,9 @@ export class ProxyServer {
           resolve()
         },
         signal,
-        this.config.preferredEndpoint
+        this.config.preferredEndpoint, { hostedWebSearch: this.config.hostedWebSearch === true && !this.config.disableTools, hostedWebSearchMaxCalls: this.config.hostedWebSearchMaxCalls, hostedSearchScope: matchedApiKey?.id ?? "anonymous" }
       ).catch(error => {
+        this.recordPartialRuntimeUsage(error, '/v1/messages', model, matchedApiKey?.id)
         if (!this.isAbortError(error, signal) && !this.isResponseClosed(res)) {
           const errorEvent = createClaudeStreamEvent('error', {
             error: { type: 'api_error', message: error.message }
@@ -3219,7 +3292,8 @@ export class ProxyServer {
   }
 
   // 处理 API 错误
-  private handleApiError(res: http.ServerResponse, account: { id: string }, error: Error, path: string, model?: string, startTime?: number, signal?: AbortSignal): void {
+  private handleApiError(res: http.ServerResponse, account: { id: string }, error: Error, path: string, model?: string, startTime?: number, signal?: AbortSignal, apiKeyId?: string): void {
+    this.recordPartialRuntimeUsage(error, path, model, apiKeyId)
     if (this.isAbortError(error, signal) || this.isResponseClosed(res)) return
     this.recordRequestFailed()
     const parsedCode = error instanceof ModelRequestError ? 400 : upstreamHttpStatus(error) ?? 500

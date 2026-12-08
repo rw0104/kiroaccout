@@ -18,14 +18,32 @@ export class KiroRuntimeError extends Error {
   readonly outputStarted: boolean
   readonly upstreamStatus?: number
   readonly retryAfterMs?: number
-  constructor(code: string, message: string, options: { outputStarted?: boolean; upstreamStatus?: number; retryAfterMs?: number } = {}) {
+  /** Only usage actually reported before failure; never an estimate of an unfinished turn. */
+  readonly partialUsage?: KiroUsage
+  constructor(code: string, message: string, options: { outputStarted?: boolean; upstreamStatus?: number; retryAfterMs?: number; partialUsage?: KiroUsage } = {}) {
     super(message)
     this.name = code === 'cancelled' ? 'AbortError' : 'KiroRuntimeError'
     this.code = code
     this.outputStarted = options.outputStarted === true
     this.upstreamStatus = options.upstreamStatus
     this.retryAfterMs = options.retryAfterMs
+    if (options.partialUsage) this.partialUsage = Object.freeze(sumRuntimeUsage(options.partialUsage))
   }
+}
+
+export function sumRuntimeUsage(...items: (KiroUsage | undefined)[]): KiroUsage {
+  const total: KiroUsage = { inputTokens: 0, outputTokens: 0, credits: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 }
+  for (const item of items) {
+    if (!item) continue
+    for (const name of ['inputTokens', 'outputTokens', 'credits', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'] as const) {
+      const value = item[name]
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) total[name] = (total[name] ?? 0) + value
+    }
+    if (item.contextUsage && typeof item.contextUsage.percentage === 'number' && Number.isFinite(item.contextUsage.percentage) && item.contextUsage.percentage >= 0) {
+      total.contextUsage = { percentage: item.contextUsage.percentage }
+    }
+  }
+  return total
 }
 
 type JsonObject = Record<string, unknown>
@@ -124,6 +142,9 @@ function messageForRuntime(value: unknown): JsonObject {
 }
 
 export interface RuntimeCallContext {
+  hostedWebSearch?: boolean
+  hostedWebSearchMaxCalls?: number
+  hostedSearchScope?: string
   /** Resolved mode for this call, when its caller has an explicit mode source. */
   modeIdentifier?: string
   /** Explicit per-call source; omitted when no client attribution was supplied. */
@@ -142,8 +163,9 @@ export function buildRuntimeRequest(account: ProxyAccount, original: KiroPayload
   if (!account.accessToken?.trim() || /[\r\n]/.test(account.accessToken)) throw new KiroRuntimeError('missing_access_token', 'A valid access token is required')
   let profileArn: string | undefined
   let profileRegion: string | undefined
-  const suppliedProfile = account.profileArn && !unsupportedEnterpriseFallback(account.profileArn) ? account.profileArn : undefined
-  const selectedProfile = suppliedProfile || (account.provider === 'BuilderId' ? BUILDER_PROFILE
+  const apiKey = account.authMethod === 'api_key'
+  const suppliedProfile = !apiKey && account.profileArn && !unsupportedEnterpriseFallback(account.profileArn) ? account.profileArn : undefined
+  const selectedProfile = apiKey ? undefined : suppliedProfile || (account.provider === 'BuilderId' ? BUILDER_PROFILE
     : ['Google', 'Github'].includes(account.provider || '') ? SOCIAL_PROFILE : undefined)
   if (selectedProfile) {
     const match = PROFILE_ARN.exec(selectedProfile)
@@ -202,7 +224,8 @@ export function buildRuntimeRequest(account: ProxyAccount, original: KiroPayload
   }
   if (modeIdentifier) headers['x-amzn-kiro-mode-identifier'] = modeIdentifier
   if (clientAttribution) headers['x-amzn-kiro-client-attribution'] = clientAttribution
-  if (account.authMethod === 'external_idp' || account.provider === 'ExternalIdp') headers.TokenType = 'EXTERNAL_IDP'
+  if (apiKey) headers.TokenType = 'API_KEY'
+  else if (account.authMethod === 'external_idp' || account.provider === 'ExternalIdp') headers.TokenType = 'EXTERNAL_IDP'
   else if (account.authMethod?.toLowerCase() === 'idc' || ['BuilderId', 'Enterprise', 'IAM_SSO', 'AWSIdC', 'Internal'].includes(account.provider ?? '')) headers.TokenType = 'SSO_OIDC'
   let body: string
   try { body = JSON.stringify(payload) } catch { throw new KiroRuntimeError('invalid_payload', 'Runtime payload cannot be serialized') }
@@ -277,6 +300,8 @@ export interface ExecuteRuntimeOptions extends RuntimeRequestOptions, RuntimeCal
   idleTimeoutMs?: number
   estimateTokens?: (text: string) => number
   onEventCounts?: (counts: Record<string, number>) => void
+  /** Explicit diagnostic consumer owns redaction and size limits. Never logged by default. */
+  onRawEvent?: (headers: Record<string, string>, event: Record<string, unknown>) => void
 }
 
 /** Single upstream invocation. Never retries or changes endpoints after a failure. */
@@ -310,6 +335,7 @@ export async function executeRuntimeRequest(options: ExecuteRuntimeOptions): Pro
     let parsed: unknown
     try { parsed = JSON.parse(utf8.decode(raw)) } catch { throw new KiroRuntimeError('invalid_event', 'Invalid Runtime event JSON') }
     if (!object(parsed)) throw new KiroRuntimeError('invalid_event', 'Invalid Runtime event payload')
+    options.onRawEvent?.(headers, parsed)
     const event = object(parsed[type]) ? parsed[type] as JsonObject : parsed
     eventCounts[type] = (eventCounts[type] ?? 0) + 1
     if (headers[':message-type'] === 'exception' || headers[':message-type'] === 'error' || ['error', 'throttlingError', 'validationError', 'serviceUnavailableError'].includes(type)) {
@@ -417,9 +443,10 @@ export async function executeRuntimeRequest(options: ExecuteRuntimeOptions): Pro
   } catch (error) {
     if (!terminal) {
       terminal = true
+      const partialUsage = hasRealInput || hasRealOutput || (usage.credits ?? 0) > 0 ? usage : undefined
       const safe = error instanceof KiroRuntimeError
-        ? new KiroRuntimeError(error.code, error.message, { outputStarted, upstreamStatus: error.upstreamStatus, retryAfterMs: error.retryAfterMs })
-        : new KiroRuntimeError('request_failed', 'Runtime request or response processing failed', { outputStarted })
+        ? new KiroRuntimeError(error.code, error.message, { outputStarted, upstreamStatus: error.upstreamStatus, retryAfterMs: error.retryAfterMs, partialUsage })
+        : new KiroRuntimeError('request_failed', 'Runtime request or response processing failed', { outputStarted, partialUsage })
       try { options.onError(safe) } catch { /* Terminal callbacks are never repeated. */ }
     }
   } finally {

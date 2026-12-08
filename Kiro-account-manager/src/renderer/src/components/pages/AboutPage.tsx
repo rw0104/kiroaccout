@@ -70,8 +70,8 @@ export function AboutPage() {
           </p>
           <p>
             {isEn 
-              ? 'Built with Electron, React and TypeScript. Account data is saved locally; authentication and account checks connect to the relevant services. Current release packages target Windows x64.'
-              : '使用 Electron、React 和 TypeScript 开发。账号资料保存在本地，登录和账号校验需要连接相关服务。当前提供 Windows x64 安装包。'}
+              ? 'Built with Electron, React and TypeScript. Account data is saved locally; authentication and account checks connect to the relevant services. Release packages support Windows x64, macOS Intel/Apple Silicon and Linux x64.'
+              : '使用 Electron、React 和 TypeScript 开发。账号资料保存在本地，登录和账号校验需要连接相关服务。发布包支持 Windows x64、macOS Intel/Apple Silicon 和 Linux x64。'}
           </p>
         </CardContent>
       </Card>
