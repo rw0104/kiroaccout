@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, mkdir, readFile, rm, writeFile, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
@@ -29,11 +29,12 @@ const context = {
   ]
 }
 async function fixture(t: Parameters<typeof test>[1] extends (arg: infer T) => unknown ? T : any) {
-  const root = await mkdtemp(join(tmpdir(), 'kiro-client-config-'))
+  const base = await realpath(tmpdir())
+  const root = await realpath(await mkdtemp(join(base, 'kiro-client-config-')))
   t.after(async () => {
     assert.ok(
-      resolve(root).startsWith(resolve(tmpdir()) + '\\') ||
-        resolve(root).startsWith(resolve(tmpdir()) + '/')
+      resolve(root).startsWith(resolve(base) + '\\') ||
+        resolve(root).startsWith(resolve(base) + '/')
     )
     await rm(root, { recursive: true, force: true })
   })

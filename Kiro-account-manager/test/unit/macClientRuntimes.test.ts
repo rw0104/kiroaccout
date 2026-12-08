@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -14,9 +14,10 @@ import { CREW_ACCESS_CONTRACT_FILES } from '../../src/main/clientCompatibility.t
 function fixture(t: TestContext) {
   const isolated = fileURLToPath(new URL('../../../.local/isolated/', import.meta.url))
   mkdirSync(isolated, { recursive: true })
-  const root = mkdtempSync(join(isolated, 'mac-clients-'))
+  const base = realpathSync(isolated)
+  const root = realpathSync(mkdtempSync(join(base, 'mac-clients-')))
   t.after(() => {
-    assert.ok(resolve(root).startsWith(resolve(isolated) + sep))
+    assert.ok(resolve(root).startsWith(resolve(base) + sep))
     rmSync(root, { recursive: true, force: true })
   })
   const put = (path: string, text: string): void => {

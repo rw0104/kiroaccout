@@ -1,6 +1,7 @@
 import { spawn, execFile } from 'node:child_process'
-import { isAbsolute, join, basename, extname, win32, posix } from 'node:path'
+import { win32, posix } from 'node:path'
 import { promisify } from 'node:util'
+const pathFor = (platform: NodeJS.Platform) => (platform === 'win32' ? win32 : posix)
 const shellQuote = (value: string): string => "'" + value.replace(/'/g, "'\"'\"'") + "'"
 const psQuote = (value: string): string => "'" + value.replace(/'/g, "''") + "'"
 export interface ClientLaunchPlan {
@@ -16,7 +17,7 @@ export function clientLaunchPlan(
   systemRoot = 'C:\\Windows'
 ): ClientLaunchPlan {
   if (
-    !isAbsolute(executable) ||
+    !pathFor(platform).isAbsolute(executable) ||
     args.some((arg) => typeof arg !== 'string' || /[\r\n\0]/.test(arg)) ||
     /[\r\n\0]/.test(executable)
   )
@@ -25,7 +26,7 @@ export function clientLaunchPlan(
   if (platform === 'win32') {
     const script = '& ' + [executable, ...args].map(psQuote).join(' ')
     return {
-      executable: join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      executable: win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       args: [
         '-NoLogo',
         '-NoProfile',
@@ -95,11 +96,13 @@ export function matchesManagedClientProcess(
     platform === 'win32'
       ? win32.normalize(value).replaceAll('\\', '/').toLowerCase()
       : posix.normalize(value)
+  const pathApi = pathFor(platform)
   const target = canonical(executable),
     name =
       platform === 'win32' ? win32.basename(executable).toLowerCase() : posix.basename(executable)
   const shim = /\.(?:cmd|bat|ps1)$/i.test(executable)
-  const base = basename(executable, extname(executable))
+  const base = pathApi
+    .basename(executable, pathApi.extname(executable))
     .toLowerCase()
     .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const shimEntry = new RegExp(
@@ -147,7 +150,8 @@ export async function isManagedClientRunning(
 ): Promise<boolean> {
   const platform = dependencies.platform ?? process.platform,
     env = dependencies.env ?? process.env
-  if (!isAbsolute(executable) || /[\r\n\0]/.test(executable)) throw new Error('客户端路径无效。')
+  if (!pathFor(platform).isAbsolute(executable) || /[\r\n\0]/.test(executable))
+    throw new Error('客户端路径无效。')
   const execute =
     dependencies.execute ??
     ((file, args) =>
@@ -159,9 +163,12 @@ export async function isManagedClientRunning(
           platform === 'win32'
             ? {
                 ...env,
-                PSModulePath: join(
+                PSModulePath: win32.join(
                   env.SystemRoot || 'C:\\Windows',
-                  'System32/WindowsPowerShell/v1.0/Modules'
+                  'System32',
+                  'WindowsPowerShell',
+                  'v1.0',
+                  'Modules'
                 )
               }
             : env
@@ -171,7 +178,13 @@ export async function isManagedClientRunning(
       const script =
         '$ErrorActionPreference="Stop"; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object Name,ExecutablePath,CommandLine) | ConvertTo-Json -Compress'
       const result = await execute(
-        join(env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+        win32.join(
+          env.SystemRoot || 'C:\\Windows',
+          'System32',
+          'WindowsPowerShell',
+          'v1.0',
+          'powershell.exe'
+        ),
         [
           '-NoLogo',
           '-NoProfile',

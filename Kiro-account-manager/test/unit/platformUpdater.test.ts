@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join, resolve, sep } from 'node:path'
@@ -39,9 +39,10 @@ function release(platform = 'darwin', arch = 'arm64', formats = ['zip', 'dmg']) 
 async function fixture(t: Parameters<Parameters<typeof test>[1]>[0], customFetch?: typeof fetch) {
   const isolated = fileURLToPath(new URL('../../../.local/isolated/', import.meta.url))
   await mkdir(isolated, { recursive: true })
-  const root = await mkdtemp(join(isolated, 'kiro-platform-updater-'))
+  const base = await realpath(isolated)
+  const root = await realpath(await mkdtemp(join(base, 'kiro-platform-updater-')))
   t.after(() => {
-    assert.ok(resolve(root).startsWith(resolve(isolated) + sep))
+    assert.ok(resolve(root).startsWith(resolve(base) + sep))
     return rm(root, { recursive: true, force: true })
   })
   const metadata = release()

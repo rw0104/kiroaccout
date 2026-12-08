@@ -30,9 +30,13 @@ test('the real store adapter updates trash admission only after a successful dur
 })
 test('interactive client launch quotes executable paths and arguments rather than evaluating shell input', () => {
   const plan = clientLaunchPlan('win32', 'C:\\Synthetic Apps\\codex.cmd', ["a'b", '$(Write-Output BAD)', '`secret'], true)
+  assert.equal(plan.executable, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
   const decoded = Buffer.from(plan.args.at(-1)!, 'base64').toString('utf16le')
   assert.equal(decoded, "& 'C:\\Synthetic Apps\\codex.cmd' 'a''b' '$(Write-Output BAD)' '`secret'")
   assert.throws(() => clientLaunchPlan('win32', 'C:\\app.exe', ['x\nnext'], true))
+  const macPlan = clientLaunchPlan('darwin', '/opt/tools/codex', ['--profile', "a'b"], true)
+  assert.equal(macPlan.executable, '/usr/bin/osascript')
+  assert.throws(() => clientLaunchPlan('linux', 'C:\\app.exe', [], false))
 })
 test('gateway compatibility requires the verified version and actual endpoint-reader pattern', () => {
   const caller = 'let t=Ago.workspace.getConfiguration("codewhisperer.config");t.inspect(e);qMe=_go("krsEndpoints");HMe=_go("cpsEndpoints");controlPlaneEndpoint'
