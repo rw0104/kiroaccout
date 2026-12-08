@@ -11,6 +11,8 @@ import { normalizeSubscriptionType } from '../../src/shared/accountSubscription.
 import { ControlPlaneError } from '../../src/main/kiroControlPlane.ts'
 import { TokenRefreshService, refreshFailureDiagnostic } from '../../src/main/authRefresh.ts'
 import { resolveAccountProxyUrl } from '../../src/main/accountProxyBinding.ts'
+import { RefreshTaskService } from '../../src/main/refreshTasks.ts'
+import { assertAccountNotTrashed } from '../../src/main/accountTrashService.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8')
@@ -51,10 +53,14 @@ function fixture(entrypoint, { provider = 'Google', responseProfile = newProfile
     credentials: { provider, authMethod: social ? 'social' : 'IdC', accessToken: oldAccess,
       refreshToken: oldRefresh, region: 'us-east-1', profileArn: existingProfile,
       ...(!social ? { clientId: 'SYNTHETIC_CLIENT', clientSecret: 'SYNTHETIC_SECRET' } : {}) }, needsTokenRefresh }
+  const auditData = new Map()
+  const refreshTasks = new RefreshTaskService({ get: key => auditData.get(key), set: (key, value) => auditData.set(key, structuredClone(value)) })
   const context = vm.createContext({
     accountProbeFailure, userInfoFailure, preserveRefreshStatus, refreshFailureDiagnostic, resolveAccountProxyUrl,
     Error, Date, Set, Promise, setTimeout, ControlPlaneError, resolveIdentity, normalizeCredentialRecord,
     parseAccountUsage, normalizeSubscriptionType,
+    refreshTasks, assertManagedAccountNotTrashed: input => assertAccountNotTrashed(accountData, input),
+    requireTrustedMainWindow: () => {}, join: () => '', __dirname: '', is: { dev: false }, process: { env: {} },
     console: { log: (...args) => logs.push(args), warn: (...args) => logs.push(args), error: (...args) => logs.push(args) },
     proxyServer: runtimeAccount === undefined ? null : { getAccountPool: () => ({ getAccount: () => runtimeAccount }) },
     store: { get: () => { storeReads++; return accountData } },

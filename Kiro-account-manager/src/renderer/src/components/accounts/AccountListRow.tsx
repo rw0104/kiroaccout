@@ -35,6 +35,7 @@ import {
   formatTokenExpiry,
   isBannedError
 } from './_helpers'
+import { formatAccountDisplayLabel } from '../../../../shared/accountPrivacy'
 
 interface AccountListRowProps {
   account: Account
@@ -57,13 +58,14 @@ function AccountListRowComponent({
 }: AccountListRowProps): React.ReactNode {
   const {
     setActiveAccount,
-    removeAccount,
+    trashAccount,
     checkAccountStatus,
     refreshAccountToken,
     toggleSelection,
     maskEmail,
-    maskNickname,
+    maskPrivateValue,
     privacyMode,
+    privacyFields,
     usagePrecision,
     updateAccountStatus,
     isAccountOperationPending,
@@ -72,13 +74,14 @@ function AccountListRowComponent({
     unbindAccountFromProxy
   } = useAccountsStore(useShallow(state => ({
     setActiveAccount: state.setActiveAccount,
-    removeAccount: state.removeAccount,
+    trashAccount: state.trashAccount,
     checkAccountStatus: state.checkAccountStatus,
     refreshAccountToken: state.refreshAccountToken,
     toggleSelection: state.toggleSelection,
     maskEmail: state.maskEmail,
-    maskNickname: state.maskNickname,
+    maskPrivateValue: state.maskPrivateValue,
     privacyMode: state.privacyMode,
+    privacyFields: state.privacyFields,
     usagePrecision: state.usagePrecision,
     updateAccountStatus: state.updateAccountStatus,
     isAccountOperationPending: (state.accountOperationCounts.get(account.id) ?? 0) > 0,
@@ -120,13 +123,13 @@ function AccountListRowComponent({
     return groups.get(account.groupId) || null
   }, [account.groupId, groups])
 
-  // 显示名（昵称优先 + 隐私模式 mask）
-  const displayName = useMemo(() => {
-    if (account.nickname) return maskNickname(account.nickname)
-    return maskEmail(account.email)
-  }, [account.nickname, account.email, maskEmail, maskNickname, privacyMode])
+  // 显示名（统一昵称 -> 邮箱 -> userId -> 未知，全量遵循隐私模式与字段配置）
+  const displayName = useMemo(
+    () => formatAccountDisplayLabel(account, privacyMode, privacyFields, isEn ? 'Unknown' : '未知'),
+    [account, privacyMode, privacyFields, isEn]
+  )
 
-  const maskedEmail = useMemo(() => maskEmail(account.email), [account.email, maskEmail])
+  const maskedEmail = useMemo(() => maskEmail(account.email), [account.email, maskEmail, privacyMode, privacyFields])
 
   // Credits
   const formatUsage = (value: number): string => {
@@ -181,10 +184,10 @@ function AccountListRowComponent({
 
   const handleDelete = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation()
-    if (!confirm(isEn ? `Delete account "${account.email}"?` : `确定删除账号 "${account.email}"？`)) return
-    try { await removeAccount(account.id) }
-    catch (error) { alert((isEn ? 'Delete failed: ' : '删除失败：') + (error instanceof Error ? error.message : 'Account retained')) }
-  }, [account.id, account.email, isEn, removeAccount])
+    if (!confirm(isEn ? `Move account "${displayName}" to the recycle bin? Restoring it will require signing in again.` : `将账号 "${displayName}" 移入回收站？恢复后需要重新登录。`)) return
+    try { await trashAccount(account.id) }
+    catch (error) { alert((isEn ? 'Move failed: ' : '移入回收站失败：') + (error instanceof Error ? error.message : 'Account retained')) }
+  }, [account.id, displayName, isEn, trashAccount])
 
   const handleLogout = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -266,8 +269,8 @@ function AccountListRowComponent({
           >
             {emailCopied ? (isEn ? 'Copied!' : '已复制!') : displayName}
           </h3>
-          {account.nickname && (
-            <span className="text-xs text-muted-foreground truncate min-w-0" title={account.email}>
+          {account.nickname && account.email && (
+            <span className="text-xs text-muted-foreground truncate min-w-0" title={maskedEmail}>
               {maskedEmail}
             </span>
           )}
@@ -281,7 +284,7 @@ function AccountListRowComponent({
               style={{ color: accountGroup.color, backgroundColor: accountGroup.color + '15' }}
             >
               <FolderOpen className="w-3 h-3" />
-              {accountGroup.name}
+              {maskPrivateValue('group', accountGroup.name)}
             </span>
           )}
           {accountTags.slice(0, 4).map(tag => {
@@ -296,7 +299,7 @@ function AccountListRowComponent({
                   borderColor: tagColor.replace(/[\d.]+\)$/, '0.30)')
                 }}
               >
-                {tag.name}
+                {maskPrivateValue('tags', tag.name)}
               </span>
             )
           })}
@@ -306,6 +309,7 @@ function AccountListRowComponent({
             </span>
           )}
 
+          {account.notes && <span className="truncate text-muted-foreground" title={maskPrivateValue('notes', account.notes)}>{maskPrivateValue('notes', account.notes)}</span>}
           {/* 错误信息（非封禁，因为封禁已用红色徽章显示） */}
           {tokenRefreshFeedback && (
             <span role="status" className={cn('truncate min-w-0', tokenRefreshFeedback.success ? 'text-success' : 'text-destructive')} title={tokenRefreshFeedback.message}>
@@ -392,8 +396,8 @@ function AccountListRowComponent({
             onClick={(e) => {
               e.stopPropagation()
               if (confirm(isEn
-                ? `Unbind ${account.email} from ${boundProxy.host}:${boundProxy.port}?`
-                : `解绑 ${account.email} 与 ${boundProxy.host}:${boundProxy.port}？`
+                ? `Unbind ${displayName} from ${boundProxy.host}:${boundProxy.port}?`
+                : `解绑 ${displayName} 与 ${boundProxy.host}:${boundProxy.port}？`
               )) {
                 unbindAccountFromProxy(account.id)
               }
@@ -574,7 +578,7 @@ function AccountListRowComponent({
             variant="ghost"
             className="h-7 w-7 hover:bg-destructive/10 hover:text-destructive"
             onClick={handleDelete}
-            title={isEn ? 'Delete' : '删除'}
+            title={isEn ? 'Move to recycle bin' : '移入回收站'}
           >
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
@@ -589,7 +593,7 @@ function AccountListRowComponent({
         <ClientSwitchDialog
           key={account.id}
           accountId={account.id}
-          accountLabel={displayName || account.userId || (isEn ? 'Unknown' : '未知')}
+          accountLabel={displayName}
           isCurrentAccount={account.isActive}
           isEn={isEn}
           api={window.api.clientSwitch}

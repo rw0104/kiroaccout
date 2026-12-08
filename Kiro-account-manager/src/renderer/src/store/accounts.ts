@@ -27,8 +27,19 @@ import { emptyOutcome, resolveExistingDuplicate, normalizeCredentialRecord, plan
 import { planBackupRestore } from '../../../shared/backupRestore'
 import { executeCredentialImport } from '../utils/accountImport'
 import { matchesAccountSearch, mergeSourceAccountNames } from '../../../shared/accountSearch'
-import { compareSubscriptionTypes, emptySubscriptionCounts, mergeAccountSubscription, normalizeAccountSubscription, normalizeSubscriptionType } from '../../../shared/accountSubscription'
+import { emptySubscriptionCounts, mergeAccountSubscription, normalizeAccountSubscription, normalizeSubscriptionType } from '../../../shared/accountSubscription'
 import { switchAccountToClients, type AccountSwitchResult, type AccountSwitchTarget } from '../../../shared/switchAccount'
+import type { AccountTrashItem } from '../../../shared/accountTrash'
+import type { ScheduledBackupRestoreRequest, ScheduledBackupRestoreResult } from '../../../shared/scheduledBackupRestore'
+import {
+  DEFAULT_ACCOUNT_FILTER,
+  DEFAULT_ACCOUNT_SORT,
+  compareAccountsForSort,
+  matchesAccountRanges,
+  normalizeAccountFilter,
+  normalizeAccountSort
+} from '../../../shared/accountListControls'
+import { DEFAULT_ACCOUNT_PRIVACY, maskAccountField, normalizeAccountPrivacy, type AccountPrivacyField, type AccountPrivacyPreferences } from '../../../shared/accountPrivacy'
 
 // ============================================
 // 账号管理 Store
@@ -84,6 +95,9 @@ function accountStorageSnapshot(state: AccountsState) {
     autoRefreshConcurrency: state.autoRefreshConcurrency,
     statusCheckInterval: state.statusCheckInterval,
     privacyMode: state.privacyMode,
+    privacyFields: state.privacyFields,
+    accountFilter: state.filter,
+    accountSort: state.sort,
     usagePrecision: state.usagePrecision,
     proxyEnabled: state.proxyEnabled,
     proxyUrl: state.proxyUrl,
@@ -388,11 +402,13 @@ const AUTO_SAVE_INTERVAL = 30 * 1000 // 每 30 秒自动保存一次
 let lastSaveHash = '' // 用于检测数据是否变化
 
 interface AccountsState {
+  privacyFields: AccountPrivacyPreferences
   // 应用版本号
   appVersion: string
 
   // 数据
   accounts: Map<string, Account>
+  accountTrash: AccountTrashItem[]
   accountOperationCounts: Map<string, number>
   groups: Map<string, AccountGroup>
   tags: Map<string, AccountTag>
@@ -493,6 +509,11 @@ interface AccountsActions {
   updateAccount: (id: string, updates: Partial<Account>) => void
   removeAccount: (id: string) => Promise<void>
   removeAccounts: (ids: string[]) => Promise<BatchOperationResult>
+  loadAccountTrash: () => Promise<void>
+  trashAccount: (id: string) => Promise<void>
+  trashAccounts: (ids: string[]) => Promise<BatchOperationResult>
+  restoreTrashedAccounts: (ids: string[]) => Promise<void>
+  purgeTrashedAccounts: (ids: string[]) => Promise<void>
 
   // 激活账号
   setActiveAccount: (id: string | null) => void
@@ -501,6 +522,7 @@ interface AccountsActions {
 
   // 分组操作
   addGroup: (group: Omit<AccountGroup, 'id' | 'createdAt' | 'order'>) => string
+  reorderGroups: (ids: string[]) => void
   updateGroup: (id: string, updates: Partial<AccountGroup>) => void
   removeGroup: (id: string) => void
   moveAccountsToGroup: (accountIds: string[], groupId: string | undefined) => void
@@ -544,7 +566,8 @@ interface AccountsActions {
   getStats: () => AccountStats
 
   // 持久化
-  loadFromStorage: () => Promise<void>
+  loadFromStorage: (confirmedSnapshot?: Awaited<ReturnType<Window['api']['loadAccounts']>>) => Promise<void>
+  restoreScheduledBackup: (request: ScheduledBackupRestoreRequest) => Promise<ScheduledBackupRestoreResult>
   /** 防抖触发持久化（推荐：高频 mutation 自动合并写盘） */
   saveToStorage: () => Promise<void>
   /** 立即持久化（用于 beforeunload 或关键操作场景） */
@@ -564,6 +587,8 @@ interface AccountsActions {
 
   // 隐私模式
   setPrivacyMode: (enabled: boolean) => void
+  setPrivacyFields: (fields: AccountPrivacyPreferences) => void
+  maskPrivateValue: (field: AccountPrivacyField, value: string | undefined) => string
   maskEmail: (email: string) => string
   maskNickname: (nickname: string | undefined) => string
 
@@ -681,10 +706,10 @@ interface AccountsActions {
 type AccountsStore = AccountsState & AccountsActions
 
 // 默认排序
-const defaultSort: AccountSort = { field: 'lastUsedAt', order: 'desc' }
+const defaultSort: AccountSort = { ...DEFAULT_ACCOUNT_SORT }
 
 // 默认筛选
-const defaultFilter: AccountFilter = {}
+const defaultFilter: AccountFilter = { ...DEFAULT_ACCOUNT_FILTER }
 
 // 从 localStorage 恢复分组 Tab（遵循 Electron renderer 环境总是可用）
 const loadActiveGroupTab = (): string => {
@@ -699,6 +724,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
   // 初始状态
   appVersion: '1.0.0',
   accounts: new Map(),
+  accountTrash: [],
   accountOperationCounts: new Map(),
   groups: new Map(),
   tags: new Map(),
@@ -718,6 +744,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
   proactiveRenewalEnabled: false,
   proactiveRenewalLeadMinutes: 15,
   privacyMode: false,
+  privacyFields: { ...DEFAULT_ACCOUNT_PRIVACY },
   usagePrecision: false,
   proxyEnabled: false,
   proxyUrl: '',
@@ -826,6 +853,59 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
       result.errors.push(...targets.map(id => ({ id, error: message })))
     } finally { set({ isSyncing: false }) }
     return result
+  }),
+
+  loadAccountTrash: async () => {
+    const accountTrash = await window.api.accountTrash.list()
+    set({ accountTrash })
+  },
+
+  trashAccount: async (id) => {
+    const result = await get().trashAccounts([id])
+    if (result.failed) throw new Error(result.errors[0]?.error || '移入回收站失败，账户已保留。')
+  },
+
+  trashAccounts: async (ids) => {
+    // Publish metadata changes before the main process archives its authoritative
+    // copy. The queue also prevents an outstanding autosave racing this move.
+    try { await get().saveAccountChanges() }
+    catch { return { success: 0, failed: new Set(ids).size, errors: [...new Set(ids)].map(id => ({ id, error: '账户修改尚未保存，未移入回收站。请重试。' })) } }
+    return enqueueAccountPersistence(async () => {
+      const targets = [...new Set(ids)]
+      const result: BatchOperationResult = { success: 0, failed: 0, errors: [] }
+      if (!targets.length) return result
+      if (targets.some(id => (get().accountOperationCounts.get(id) ?? 0) > 0)) {
+        return { success: 0, failed: targets.length, errors: targets.map(id => ({ id, error: '账户操作仍在进行，请完成后再移入回收站。' })) }
+      }
+      set({ isSyncing: true })
+      try {
+        const response = await window.api.accountTrash.move(targets)
+        set(current => ({ ...accountStateWithout(current, response.ids), accountTrash: response.items }))
+        result.success = response.ids.length
+      } catch (error) {
+        result.failed = targets.length
+        const message = error instanceof Error ? error.message : '移入回收站失败，账户已保留。'
+        result.errors = targets.map(id => ({ id, error: message }))
+      } finally { set({ isSyncing: false }) }
+      return result
+    })
+  },
+
+  restoreTrashedAccounts: async (ids) => {
+    await get().saveAccountChanges()
+    await enqueueAccountPersistence(async () => {
+      const response = await window.api.accountTrash.restore([...new Set(ids)])
+      set(current => {
+        const accounts = new Map(current.accounts)
+        for (const [id, account] of Object.entries(response.restoredAccounts ?? {})) accounts.set(id, account as Account)
+        return { accounts, accountTrash: response.items }
+      })
+    })
+  },
+
+  purgeTrashedAccounts: async (ids) => enqueueAccountPersistence(async () => {
+    const response = await window.api.accountTrash.purge([...new Set(ids)])
+    set({ accountTrash: response.items })
   }),
 
   // ==================== 激活账号 ====================
@@ -959,6 +1039,13 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
 
   // ==================== 分组操作 ====================
 
+  reorderGroups: (ids) => {
+    const groups = get().groups
+    if (ids.length !== groups.size || new Set(ids).size !== ids.length || ids.some(id => !groups.has(id))) return
+    set({ groups: new Map(ids.map((id, order) => [id, { ...groups.get(id)!, order }])) })
+    void get().saveToStorage()
+  },
+
   addGroup: (groupData) => {
     const id = uuidv4()
     const { groups } = get()
@@ -1005,7 +1092,16 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
         }
       }
 
-      return { groups, accounts }
+      const nextGroupIds = state.filter?.groupIds?.filter((groupId) => groupId !== id)
+      const filter = state.filter?.groupIds
+        ? normalizeAccountFilter({ ...state.filter, groupIds: nextGroupIds })
+        : state.filter
+      const activeGroupTab = state.activeGroupTab === id ? 'all' : state.activeGroupTab
+      if (state.activeGroupTab === id) {
+        try { localStorage.setItem('accounts_activeGroupTab', 'all') } catch { /* no-op */ }
+      }
+
+      return { groups, accounts, filter, activeGroupTab }
     })
     get().saveToStorage()
   },
@@ -1069,7 +1165,12 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
         }
       }
 
-      return { tags, accounts }
+      const nextTagIds = state.filter?.tagIds?.filter((tagId) => tagId !== id)
+      const filter = state.filter?.tagIds
+        ? normalizeAccountFilter({ ...state.filter, tagIds: nextTagIds })
+        : state.filter
+
+      return { tags, accounts, filter }
     })
     get().saveToStorage()
   },
@@ -1108,11 +1209,19 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
   // ==================== 筛选和排序 ====================
 
   setFilter: (filter) => {
-    set({ filter })
+    const { groups, tags } = get()
+    set({
+      filter: normalizeAccountFilter(filter, {
+        validGroupIds: new Set(groups.keys()),
+        validTagIds: new Set(tags.keys())
+      })
+    })
+    get().saveToStorage()
   },
 
   clearFilter: () => {
-    set({ filter: defaultFilter })
+    set({ filter: { ...DEFAULT_ACCOUNT_FILTER } })
+    get().saveToStorage()
   },
 
   setActiveGroupTab: (tab) => {
@@ -1121,7 +1230,8 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
   },
 
   setSort: (sort) => {
-    set({ sort })
+    set({ sort: normalizeAccountSort(sort) })
+    get().saveToStorage()
   },
 
   getFilteredAccounts: () => {
@@ -1204,43 +1314,16 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
     }
 
     // 封禁筛选
+    if ([filter.totalCreditsMin, filter.totalCreditsMax, filter.remainingCreditsMin, filter.remainingCreditsMax, filter.createdFrom, filter.createdTo].some(value => value != null)) {
+      result = result.filter(account => matchesAccountRanges(account, filter))
+    }
+
     if (filter.bannedOnly) {
       result = result.filter((a) => isBannedAccountError(a.lastError))
     }
 
-    // 应用排序
-    result.sort((a, b) => {
-      let cmp = 0
-
-      switch (sort.field) {
-        case 'email':
-          cmp = a.email.localeCompare(b.email)
-          break
-        case 'nickname':
-          cmp = (a.nickname ?? '').localeCompare(b.nickname ?? '')
-          break
-        case 'subscription':
-          cmp = compareSubscriptionTypes(a.subscription, b.subscription)
-          break
-        case 'usage':
-          cmp = a.usage.percentUsed - b.usage.percentUsed
-          break
-        case 'daysRemaining':
-          cmp = (a.subscription.daysRemaining ?? 999) - (b.subscription.daysRemaining ?? 999)
-          break
-        case 'lastUsedAt':
-          cmp = a.lastUsedAt - b.lastUsedAt
-          break
-        case 'createdAt':
-          cmp = a.createdAt - b.createdAt
-          break
-        case 'status':
-          cmp = a.status.localeCompare(b.status)
-          break
-      }
-
-      return sort.order === 'desc' ? -cmp : cmp
-    })
+    // 应用排序（含稳定兜底键）
+    result.sort((a, b) => compareAccountsForSort(a, b, sort))
 
     // 写入缓存：下次相同输入直接命中
     _filterCache = { accounts, filter, sort, activeGroupTab, output: result }
@@ -1345,8 +1428,10 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
       const now = Date.now()
       const credentials = { ...credential }
       delete credentials.sourceAccountNames
+      delete credentials.notes
       get().addAccount({
         email: item.email.trim(), password: credential.password, nickname: credential.nickname,
+        notes: credential.notes,
         sourceAccountNames: mergeSourceAccountNames(credential.sourceAccountNames, [credential.email]),
         userId: credential.userId, idp: credential.provider, groupId: item.groupId,
         credentials: { ...credentials, accessToken: credential.accessToken || '', csrfToken: '', expiresAt: credential.expiresAt || now },
@@ -1431,6 +1516,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
       verify: (credential) => {
         const input = { ...credential, clientId: credential.clientId || '', clientSecret: credential.clientSecret || '' }
         delete input.sourceAccountNames
+        delete input.notes
         return window.api.verifyAccountCredentials(input)
       },
       add: (account) => get().addAccount(account),
@@ -1876,15 +1962,33 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
 
   // ==================== 持久化 ====================
 
-  loadFromStorage: async () => {
+  restoreScheduledBackup: async (request) => {
+    await get().saveAccountChanges()
+    return enqueueAccountPersistence(async () => {
+      const result = await window.api.restoreScheduledBackup(request)
+      if (result.success && result.accountData) {
+        set({ autoRefreshPreferenceEdited: false, ...(result.settingsRestored ? { proactiveRenewalEnabled: false } : {}) })
+        await get().loadFromStorage(result.accountData as Awaited<ReturnType<Window['api']['loadAccounts']>>)
+      }
+      const { accountData: _snapshot, ...summary } = result
+      return summary
+    })
+  },
+
+  loadFromStorage: async (confirmedSnapshot) => {
     set({ isLoading: true })
 
     try {
       // 获取应用版本号
-      const appVersion = await window.api.getAppVersion()
-      set({ appVersion })
+      if (confirmedSnapshot === undefined) {
+        const appVersion = await window.api.getAppVersion()
+        set({ appVersion })
+      }
 
-      const data = await window.api.loadAccounts()
+      const data = confirmedSnapshot === undefined ? await window.api.loadAccounts() : confirmedSnapshot
+      // Trash is read through a summaries-only endpoint. Archived credentials
+      // never need to enter the renderer or an ordinary save snapshot.
+      if (confirmedSnapshot === undefined) try { await get().loadAccountTrash() } catch { /* Opening the bin offers retry. */ }
 
       if (data) {
         const accounts = new Map(Object.entries(data.accounts ?? {}) as [string, Account][])
@@ -1928,10 +2032,32 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
           }
         }
 
+        const groups = new Map(Object.entries(data.groups ?? {}) as [string, AccountGroup][])
+        const tags = new Map(Object.entries(data.tags ?? {}) as [string, AccountTag][])
+        const rawData = data as unknown as Record<string, unknown>
+        const rawFilter = rawData.accountFilter !== undefined ? rawData.accountFilter : rawData.filter
+        const rawSort = rawData.accountSort !== undefined ? rawData.accountSort : rawData.sort
+        const restoredFilter = rawFilter !== undefined
+          ? normalizeAccountFilter(rawFilter, { validGroupIds: new Set(groups.keys()), validTagIds: new Set(tags.keys()) })
+          : normalizeAccountFilter(get().filter, { validGroupIds: new Set(groups.keys()), validTagIds: new Set(tags.keys()) })
+        const restoredSort = rawSort !== undefined
+          ? normalizeAccountSort(rawSort)
+          : normalizeAccountSort(get().sort ?? DEFAULT_ACCOUNT_SORT)
+        const currentTab = get().activeGroupTab
+        const restoredActiveGroupTab = currentTab === 'all' || currentTab === 'ungrouped' || groups.has(currentTab)
+          ? currentTab
+          : 'all'
+        if (restoredActiveGroupTab !== currentTab) {
+          try { localStorage.setItem('accounts_activeGroupTab', restoredActiveGroupTab) } catch { /* no-op */ }
+        }
+
         set({
           accounts,
-          groups: new Map(Object.entries(data.groups ?? {}) as [string, AccountGroup][]),
-          tags: new Map(Object.entries(data.tags ?? {}) as [string, AccountTag][]),
+          groups,
+          tags,
+          filter: restoredFilter,
+          sort: restoredSort,
+          activeGroupTab: restoredActiveGroupTab,
           activeAccountId,
           ...(get().autoRefreshPreferenceEdited ? {} : {
             autoRefreshEnabled: data.autoRefreshEnabled ?? true,
@@ -1941,6 +2067,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
           autoRefreshSyncInfo: data.autoRefreshSyncInfo ?? true,
           statusCheckInterval: data.statusCheckInterval ?? 60,
           privacyMode: data.privacyMode ?? false,
+          privacyFields: data.privacyFields ? normalizeAccountPrivacy(data.privacyFields) : get().privacyFields,
           usagePrecision: data.usagePrecision ?? false,
           proxyEnabled: data.proxyEnabled ?? false,
           proxyUrl: data.proxyUrl ?? '',
@@ -1970,12 +2097,12 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
         get().applyTheme()
 
         // 如果代理已启用，通过 store 的 setProxy（会自动 normalize URL 并回写 UI）
-        if (data.proxyEnabled && data.proxyUrl) {
+        if (confirmedSnapshot === undefined && data.proxyEnabled && data.proxyUrl) {
           void get().setProxy(true, data.proxyUrl)
         }
 
         // 如果自动换号已启用，启动定时器
-        if (data.autoSwitchEnabled) {
+        if (confirmedSnapshot === undefined && data.autoSwitchEnabled) {
           get().startAutoSwitch()
         }
 
@@ -1990,7 +2117,12 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
 
         // SSO 同步（含潜在网络请求）异步执行，不阻塞首屏加载
         // 完成后通过 set 应用结果，UI 会自然更新
-        queueMicrotask(() => { void syncLocalSsoAccountAsync(get, set) })
+        if (confirmedSnapshot === undefined) queueMicrotask(() => { void syncLocalSsoAccountAsync(get, set) })
+        else {
+          if (!data.autoRefreshEnabled) get().stopAutoTokenRefresh()
+          if (!data.autoSwitchEnabled) get().stopAutoSwitch()
+          void get().loadAccountTrash().catch(() => {})
+        }
       }
     } catch (error) {
       console.error('Failed to load accounts:', error)
@@ -2141,19 +2273,19 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
     get().saveToStorage()
   },
 
+  setPrivacyFields: (fields) => {
+    set({ privacyFields: normalizeAccountPrivacy(fields) })
+    void get().saveToStorage()
+  },
+
+  maskPrivateValue: (field, value) => maskAccountField(field, value, get().privacyMode, get().privacyFields),
+
   maskEmail: (email) => {
-    if (!get().privacyMode || !email) return email
-    // 生成固定长度的随机字符串作为伪装邮箱
-    const hash = email.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0)
-    const maskedName = `user${(hash % 100000).toString().padStart(5, '0')}`
-    return `${maskedName}@***.com`
+    return maskAccountField('email', email, get().privacyMode, get().privacyFields)
   },
 
   maskNickname: (nickname) => {
-    if (!get().privacyMode || !nickname) return nickname || ''
-    // 基于原始昵称生成固定的伪装昵称
-    const hash = nickname.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0)
-    return `用户${(hash % 100000).toString().padStart(5, '0')}`
+    return maskAccountField('nickname', nickname, get().privacyMode, get().privacyFields)
   },
 
   // ==================== 使用量精度 ====================
@@ -2580,7 +2712,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
     console.log(`[BackgroundRefresh] Triggering refresh for ${accountsToRefresh.length} accounts (syncInfo: ${autoRefreshSyncInfo})...`)
     
     // 调用主进程后台刷新，不等待结果（通过 IPC 事件接收）
-    window.api.backgroundBatchRefresh(accountsToRefresh, autoRefreshConcurrency, autoRefreshSyncInfo)
+    window.api.backgroundBatchRefresh(accountsToRefresh, autoRefreshConcurrency, autoRefreshSyncInfo, 'automatic')
   },
 
   // 处理后台刷新结果（兼容入口；高频场景请走 applyBackgroundRefreshResults 批量）

@@ -3,6 +3,7 @@ import { Button, Badge } from '../ui'
 import { useAccountsStore } from '@/store/accounts'
 import { useTranslation } from '@/hooks/useTranslation'
 import { AccountFilterPanel } from './AccountFilter'
+import { PrivacyFieldsMenu } from './PrivacyFieldsMenu'
 import { toRgba } from './_helpers'
 import { cn } from '@/lib/utils'
 import { Network as NetworkIcon, Link2 as Link2Icon, Unlink as UnlinkIcon } from 'lucide-react'
@@ -25,6 +26,7 @@ import {
   X,
   Minus,
   LayoutGrid,
+  Rows3,
   List as ListIcon,
   Users,
   Inbox,
@@ -34,7 +36,7 @@ import {
   KeyRound
 } from 'lucide-react'
 
-export type AccountViewMode = 'grid' | 'list'
+export type AccountViewMode = 'grid' | 'compact' | 'list'
 
 interface AccountToolbarProps {
   onAddAccount: () => void
@@ -65,13 +67,15 @@ export function AccountToolbar({
     selectedIds,
     selectAll,
     deselectAll,
-    removeAccounts,
+    trashAccounts,
     batchRefreshTokens,
     batchCheckStatus,
     getFilteredAccounts,
     getStats,
     privacyMode,
+    privacyFields,
     setPrivacyMode,
+    maskPrivateValue,
     groups,
     tags,
     accounts,
@@ -249,7 +253,7 @@ export function AccountToolbar({
     const g = groups.get(activeGroupTab)
     if (g) {
       return {
-        label: g.name,
+        label: maskPrivateValue('group', g.name),
         color: g.color ? toRgba(g.color) : undefined,
         icon: <FolderPlus className="h-4 w-4 mr-1.5" />,
         count: tabCounts.byGroup.get(g.id) || 0
@@ -262,7 +266,7 @@ export function AccountToolbar({
       icon: <Users className="h-4 w-4 mr-1.5" />,
       count: tabCounts.all
     }
-  }, [activeGroupTab, groups, tabCounts, isEn])
+  }, [activeGroupTab, groups, tabCounts, isEn, maskPrivateValue, privacyMode, privacyFields])
 
   const handleSearch = (value: string): void => {
     setFilter({ ...filter, search: value || undefined })
@@ -290,9 +294,9 @@ export function AccountToolbar({
 
   const handleBatchDelete = async (): Promise<void> => {
     if (selectedCount === 0) return
-    if (confirm(isEn ? `Delete ${selectedCount} selected accounts?` : `确定要删除选中的 ${selectedCount} 个账号吗？`)) {
-      const result = await removeAccounts(Array.from(selectedIds))
-      if (result.failed) alert((isEn ? 'Delete failed: ' : '删除失败：') + result.errors[0].error)
+    if (confirm(isEn ? `Move ${selectedCount} selected accounts to the recycle bin? Restoring them will require signing in again.` : `将选中的 ${selectedCount} 个账号移入回收站？恢复后需要重新登录。`)) {
+      const result = await trashAccounts(Array.from(selectedIds))
+      if (result.failed) alert((isEn ? 'Move failed: ' : '移入回收站失败：') + result.errors[0].error)
     }
   }
 
@@ -336,6 +340,7 @@ export function AccountToolbar({
             >
               <LayoutGrid className="h-4 w-4" />
             </button>
+            <button type="button" onClick={() => onViewModeChange('compact')} title={isEn ? 'Compact cards' : '紧凑卡片'} aria-label={isEn ? 'Compact cards' : '紧凑卡片'} className={`flex h-8 w-8 items-center justify-center transition-colors ${viewMode === 'compact' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted'}`}><Rows3 className="h-4 w-4" /></button>
             <button
               type="button"
               onClick={() => onViewModeChange('list')}
@@ -534,7 +539,7 @@ export function AccountToolbar({
                           className="w-2.5 h-2.5 rounded-full flex-shrink-0"
                           style={{ backgroundColor: color || 'var(--color-muted-foreground)' }}
                         />,
-                        group.name,
+                        maskPrivateValue('group', group.name),
                         count,
                         color,
                         selectedCount > 0 ? {
@@ -626,7 +631,7 @@ export function AccountToolbar({
                           {isAll && <Check className="h-3 w-3 text-white" />}
                           {isPartial && <Minus className="h-3 w-3" style={{ color: tag.color || '#888' }} />}
                         </div>
-                        <span className="truncate flex-1">{tag.name}</span>
+                        <span className="truncate flex-1">{maskPrivateValue('tags', tag.name)}</span>
                         {isPartial && (
                           <span className="text-xs text-muted-foreground">{count}/{total}</span>
                         )}
@@ -786,6 +791,7 @@ export function AccountToolbar({
           >
             {privacyMode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           </Button>
+          <PrivacyFieldsMenu isEn={isEn} />
           {/* 筛选按钮与气泡 */}
           <div className="relative">
             <Button
@@ -844,8 +850,8 @@ export function AccountToolbar({
             onClick={handleBatchDelete}
             disabled={selectedCount === 0}
             title={selectedCount > 0
-              ? (isEn ? `Delete ${selectedCount} selected accounts` : `删除选中的 ${selectedCount} 个账号`)
-              : (isEn ? 'Delete (select first)' : '删除选中账号（请先选中账号）')
+              ? (isEn ? `Move ${selectedCount} selected accounts to recycle bin` : `移入回收站：${selectedCount} 个选中账号`)
+              : (isEn ? 'Recycle bin (select first)' : '移入回收站（请先选中账号）')
             }
           >
             <Trash2 className="h-4 w-4" />

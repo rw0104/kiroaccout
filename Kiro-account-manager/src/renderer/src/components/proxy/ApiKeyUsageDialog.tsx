@@ -1,34 +1,18 @@
-import { useState, useMemo } from 'react'
-import { X, BarChart3, Clock, Cpu, Coins, TrendingUp } from 'lucide-react'
-import { Button, Card, CardContent, CardHeader, CardTitle, Badge } from '../ui'
+import { useEffect, useMemo, useState } from 'react'
+import { X, BarChart3, Download, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Button, Card, CardContent, CardHeader, CardTitle } from '../ui'
 import { useTranslation } from '../../hooks/useTranslation'
-
-interface UsageRecord {
-  timestamp: number
-  model: string
-  inputTokens: number
-  outputTokens: number
-  credits: number
-  path: string
-}
-
-interface ModelStats {
-  requests: number
-  credits: number
-  inputTokens: number
-  outputTokens: number
-}
-
-interface DailyStats {
-  requests: number
-  credits: number
-  inputTokens: number
-  outputTokens: number
-}
-
+import { createXlsxBytes } from '../../../../shared/xlsxExport'
+import {
+  proxyUsageRange,
+  proxyUsageRetention,
+  proxyUsageExportRows,
+  type ProxyUsageRecord,
+  type ProxyDailyUsage
+} from '../../../../shared/proxyUsageHistory'
 interface ApiKeyUsageDialogProps {
   open: boolean
-  onOpenChange: (open: boolean) => void
+  onOpenChange(open: boolean): void
   apiKey: {
     id: string
     name: string
@@ -37,270 +21,447 @@ interface ApiKeyUsageDialogProps {
       totalCredits: number
       totalInputTokens: number
       totalOutputTokens: number
-      daily: Record<string, DailyStats>
-      byModel?: Record<string, ModelStats>
+      daily: Record<string, ProxyDailyUsage>
+      byModel?: Record<string, ProxyDailyUsage>
     }
-    usageHistory?: UsageRecord[]
+    usageHistory?: ProxyUsageRecord[]
   } | null
 }
-
-export function ApiKeyUsageDialog({ open, onOpenChange, apiKey }: ApiKeyUsageDialogProps) {
-  const { t } = useTranslation()
-  const isEn = t('common.unknown') === 'Unknown'
-  const [activeTab, setActiveTab] = useState<'history' | 'model' | 'daily'>('history')
-
-  const formatTime = (timestamp: number) => {
-    const date = new Date(timestamp)
-    return date.toLocaleString()
-  }
-
-  const formatModel = (model: string) => {
-    return model.replace('anthropic.', '').replace('-v1:0', '')
-  }
-
-  // 计算每日统计（最近7天）
-  const dailyChartData = useMemo(() => {
-    if (!apiKey?.usage.daily) return []
-    const entries = Object.entries(apiKey.usage.daily)
-      .sort((a, b) => b[0].localeCompare(a[0]))
-      .slice(0, 7)
-      .reverse()
-    return entries.map(([date, stats]) => ({
-      date: date.slice(5), // MM-DD
-      ...stats
-    }))
-  }, [apiKey?.usage.daily])
-
-  // 计算模型统计
-  const modelStats = useMemo(() => {
-    if (!apiKey?.usage.byModel) return []
-    return Object.entries(apiKey.usage.byModel)
-      .map(([model, stats]) => ({
-        model: formatModel(model),
-        ...stats
-      }))
+const DAY = 86400000
+const utcDay = (stamp: number): string => new Date(stamp).toISOString().slice(0, 10)
+export function ApiKeyUsageDialog({
+  open,
+  onOpenChange,
+  apiKey
+}: ApiKeyUsageDialogProps): React.JSX.Element | null {
+  const { t } = useTranslation(),
+    isEn = t('common.unknown') === 'Unknown'
+  const [tab, setTab] = useState<'history' | 'model' | 'daily'>('history')
+  const [from, setFrom] = useState(() => utcDay(Date.now() - 6 * DAY)),
+    [to, setTo] = useState(() => utcDay(Date.now()))
+  const [page, setPage] = useState(0),
+    [error, setError] = useState(''),
+    [busy, setBusy] = useState(false)
+  const [limit, setLimit] = useState(1000),
+    [days, setDays] = useState(90)
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    setPage(0)
+    setError('')
+    void window.api
+      .proxyGetStatus()
+      .then((value) => {
+        if (!active) return
+        const config = proxyUsageRetention(
+          value.config as { apiKeyUsageHistoryLimit?: number; apiKeyUsageRetentionDays?: number }
+        )
+        setLimit(config.limit)
+        setDays(config.days)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [open, apiKey?.id])
+  useEffect(() => {
+    setPage(0)
+  }, [from, to, tab])
+  const query = useMemo(() => {
+    try {
+      return { range: proxyUsageRange(from, to), error: '' }
+    } catch (e) {
+      return { range: undefined, error: e instanceof Error ? e.message : 'Invalid range' }
+    }
+  }, [from, to])
+  const history = useMemo(
+    () =>
+      query.range
+        ? (apiKey?.usageHistory ?? [])
+            .filter((row) => row.timestamp >= query.range!.from && row.timestamp <= query.range!.to)
+            .sort((a, b) => b.timestamp - a.timestamp)
+        : [],
+    [apiKey?.usageHistory, query]
+  )
+  const daily = useMemo(() => {
+    if (!query.range) return []
+    const rows: Array<ProxyDailyUsage & { date: string }> = []
+    for (let stamp = query.range.from; stamp <= query.range.to; stamp += DAY) {
+      const date = utcDay(stamp)
+      rows.push({
+        date,
+        ...(apiKey?.usage.daily[date] ?? {
+          requests: 0,
+          credits: 0,
+          inputTokens: 0,
+          outputTokens: 0
+        })
+      })
+    }
+    return rows
+  }, [apiKey?.usage.daily, query])
+  const models = useMemo(() => {
+    const totals = new Map<string, ProxyDailyUsage>()
+    for (const row of history) {
+      const total = totals.get(row.model) ?? {
+        requests: 0,
+        credits: 0,
+        inputTokens: 0,
+        outputTokens: 0
+      }
+      total.requests++
+      total.credits += row.credits
+      total.inputTokens += row.inputTokens
+      total.outputTokens += row.outputTokens
+      totals.set(row.model, total)
+    }
+    return [...totals]
+      .map(([model, total]) => ({ model, ...total }))
       .sort((a, b) => b.requests - a.requests)
-  }, [apiKey?.usage.byModel])
-
-  // 计算最大值用于图表
-  const maxDailyCredits = useMemo(() => {
-    return Math.max(...dailyChartData.map(d => d.credits), 0.001)
-  }, [dailyChartData])
-
-  const maxModelRequests = useMemo(() => {
-    return Math.max(...modelStats.map(m => m.requests), 1)
-  }, [modelStats])
-
+  }, [history])
   if (!open || !apiKey) return null
-
+  const totals = daily.reduce(
+    (sum, row) => ({
+      requests: sum.requests + row.requests,
+      credits: sum.credits + row.credits,
+      inputTokens: sum.inputTokens + row.inputTokens,
+      outputTokens: sum.outputTokens + row.outputTokens
+    }),
+    { requests: 0, credits: 0, inputTokens: 0, outputTokens: 0 }
+  )
+  const maximum = Math.max(0.001, ...daily.map((row) => row.credits)),
+    pages = Math.max(1, Math.ceil(history.length / 100))
+  const exportData = async (): Promise<void> => {
+    setBusy(true)
+    setError('')
+    try {
+      const rows =
+        tab === 'history'
+          ? proxyUsageExportRows(history)
+          : tab === 'daily'
+            ? [
+                ['日期（UTC）', '请求', '积分', '输入Tokens', '输出Tokens'],
+                ...daily.map((row) => [
+                  row.date,
+                  row.requests,
+                  row.credits,
+                  row.inputTokens,
+                  row.outputTokens
+                ])
+              ]
+            : [
+                ['模型', '请求（留存明细）', '积分', '输入Tokens', '输出Tokens'],
+                ...models.map((row) => [
+                  row.model,
+                  row.requests,
+                  row.credits,
+                  row.inputTokens,
+                  row.outputTokens
+                ])
+              ]
+      await window.api.exportBinaryFile(
+        createXlsxBytes('反代Key用量', rows),
+        `proxy-key-${tab}-${from}-${to}.xlsx`
+      )
+    } catch {
+      setError(isEn ? 'Export failed.' : '导出失败，请检查文件权限。')
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="反代Key用量"
+    >
       <div className="absolute inset-0 bg-black/50" onClick={() => onOpenChange(false)} />
-      <Card className="relative w-[900px] max-h-[85vh] shadow-2xl border-0 overflow-hidden animate-in fade-in zoom-in-95 duration-200 glass-card-strong">
-        <CardHeader className="pb-3 border-b sticky top-0 z-10">
+      <Card className="relative w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden glass-card-strong">
+        <CardHeader className="border-b p-4 space-y-3">
           <div className="flex items-center justify-between">
             <CardTitle className="text-lg flex items-center gap-2">
-              <BarChart3 className="h-5 w-5 text-primary" />
-              {isEn ? 'Usage Details' : '用量详情'} - {apiKey.name}
+              <BarChart3 className="h-5 w-5" />
+              {isEn ? 'Proxy Key Usage' : '反代Key用量'} · {apiKey.name}
             </CardTitle>
-            <Button variant="ghost" size="icon" className="h-8 w-8 rounded-lg hover:bg-red-500 hover:text-white transition-colors" onClick={() => onOpenChange(false)}>
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => onOpenChange(false)}
+              aria-label="关闭"
+            >
               <X className="h-4 w-4" />
             </Button>
           </div>
-          
-          {/* 总计统计 */}
-          <div className="grid grid-cols-4 gap-4 mt-4">
-            <div className="bg-primary/10 rounded-lg p-3">
-              <div className="text-xs text-muted-foreground mb-1">{isEn ? 'Total Requests' : '总请求数'}</div>
-              <div className="text-xl font-bold text-primary">{apiKey.usage.totalRequests.toLocaleString()}</div>
-            </div>
-            <div className="bg-success/10 rounded-lg p-3">
-              <div className="text-xs text-muted-foreground mb-1">{isEn ? 'Total Credits' : '总 Credits'}</div>
-              <div className="text-xl font-bold text-success">{apiKey.usage.totalCredits.toFixed(4)}</div>
-            </div>
-            <div className="bg-primary/10 rounded-lg p-3">
-              <div className="text-xs text-muted-foreground mb-1">{isEn ? 'Input Tokens' : '输入 Tokens'}</div>
-              <div className="text-xl font-bold text-primary">{apiKey.usage.totalInputTokens.toLocaleString()}</div>
-            </div>
-            <div className="bg-[var(--gradient-to)]/10 rounded-lg p-3">
-              <div className="text-xs text-muted-foreground mb-1">{isEn ? 'Output Tokens' : '输出 Tokens'}</div>
-              <div className="text-xl font-bold text-[var(--gradient-to)]">{apiKey.usage.totalOutputTokens.toLocaleString()}</div>
-            </div>
-          </div>
-
-          {/* Tab 切换 */}
-          <div className="flex gap-2 mt-4">
-            <Button
-              variant={activeTab === 'history' ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setActiveTab('history')}
-            >
-              <Clock className="h-4 w-4 mr-1" />
-              {isEn ? 'History' : '历史记录'}
-            </Button>
-            <Button
-              variant={activeTab === 'model' ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setActiveTab('model')}
-            >
-              <Cpu className="h-4 w-4 mr-1" />
-              {isEn ? 'By Model' : '按模型'}
-            </Button>
-            <Button
-              variant={activeTab === 'daily' ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setActiveTab('daily')}
-            >
-              <TrendingUp className="h-4 w-4 mr-1" />
-              {isEn ? 'Daily Stats' : '每日统计'}
+          <div className="flex flex-wrap gap-2 items-center text-xs">
+            {[7, 30, 90].map((count) => (
+              <Button
+                key={count}
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setFrom(utcDay(Date.now() - (count - 1) * DAY))
+                  setTo(utcDay(Date.now()))
+                }}
+              >
+                {count}
+                {isEn ? ' days' : '天'}
+              </Button>
+            ))}
+            <input
+              type="date"
+              className="border rounded bg-background p-1"
+              aria-label="起始日期UTC"
+              value={from}
+              onChange={(e) => setFrom(e.target.value)}
+            />
+            <span>—</span>
+            <input
+              type="date"
+              className="border rounded bg-background p-1"
+              aria-label="结束日期UTC"
+              value={to}
+              onChange={(e) => setTo(e.target.value)}
+            />
+            <span>UTC</span>
+            <Button size="sm" disabled={busy || !!query.error} onClick={() => void exportData()}>
+              <Download className="h-4 w-4 mr-1" />
+              Excel
             </Button>
           </div>
+          <div className="grid grid-cols-4 gap-2 text-xs">
+            {[
+              [isEn ? 'Range requests' : '范围请求', totals.requests.toLocaleString()],
+              ['Credits', totals.credits.toFixed(4)],
+              ['Input Tokens', totals.inputTokens.toLocaleString()],
+              ['Output Tokens', totals.outputTokens.toLocaleString()]
+            ].map(([name, value]) => (
+              <div key={name} className="bg-muted/40 rounded p-2">
+                <p className="text-muted-foreground">{name}</p>
+                <p className="font-semibold text-base mt-1">{value}</p>
+              </div>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {isEn
+              ? 'Range totals use UTC daily buckets. History and model breakdowns use retained details and may cover fewer requests. Lifetime quota accounting is unchanged.'
+              : '范围总计来自UTC每日汇总；历史和模型统计来自留存明细，条数可能较少。累计配额计费不随筛选或留存清理改变。'}{' '}
+            {isEn ? 'Lifetime credits: ' : '累计积分：'}
+            {apiKey.usage.totalCredits.toFixed(4)}
+          </p>
+          <div className="flex gap-2">
+            {(['history', 'model', 'daily'] as const).map((value) => (
+              <Button
+                key={value}
+                size="sm"
+                variant={tab === value ? 'default' : 'outline'}
+                onClick={() => setTab(value)}
+              >
+                {isEn ? value : { history: '历史明细', model: '按模型', daily: '每日统计' }[value]}
+              </Button>
+            ))}
+          </div>
+          {(error || query.error) && (
+            <p role="alert" className="text-sm text-destructive">
+              {error || query.error}
+            </p>
+          )}
         </CardHeader>
-        
-        <CardContent className="p-4 max-h-[calc(85vh-280px)] overflow-y-auto">
-          {/* 历史记录 */}
-          {activeTab === 'history' && (
-            <div>
-              {apiKey.usageHistory && apiKey.usageHistory.length > 0 ? (
-                <table className="w-full text-sm">
-                  <thead className="bg-muted/50 sticky top-0">
-                    <tr>
-                      <th className="text-left p-2 font-medium">{isEn ? 'Time' : '时间'}</th>
-                      <th className="text-left p-2 font-medium">{isEn ? 'Model' : '模型'}</th>
-                      <th className="text-left p-2 font-medium">{isEn ? 'Path' : '路径'}</th>
-                      <th className="text-right p-2 font-medium">{isEn ? 'In' : '输入'}</th>
-                      <th className="text-right p-2 font-medium">{isEn ? 'Out' : '输出'}</th>
-                      <th className="text-right p-2 font-medium">Credits</th>
+        <CardContent className="overflow-auto p-4 space-y-3 min-h-0">
+          {tab === 'history' && (
+            <>
+              <table className="w-full text-xs">
+                <thead className="text-left">
+                  <tr>
+                    <th>时间</th>
+                    <th>模型</th>
+                    <th>接口</th>
+                    <th>输入</th>
+                    <th>输出</th>
+                    <th>积分</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.slice(page * 100, (page + 1) * 100).map((row, index) => (
+                    <tr key={`${row.timestamp}-${index}`} className="border-b">
+                      <td className="py-2">{new Date(row.timestamp).toLocaleString()}</td>
+                      <td className="max-w-40 truncate">{row.model}</td>
+                      <td>{row.path}</td>
+                      <td>{row.inputTokens}</td>
+                      <td>{row.outputTokens}</td>
+                      <td>{row.credits.toFixed(6)}</td>
                     </tr>
-                  </thead>
-                  <tbody className="font-mono">
-                    {apiKey.usageHistory.map((record, idx) => (
-                      <tr key={idx} className="border-b border-muted/30 hover:bg-muted/30">
-                        <td className="p-2 text-muted-foreground whitespace-nowrap text-xs">{formatTime(record.timestamp)}</td>
-                        <td className="p-2 truncate max-w-[150px]" title={record.model}>{formatModel(record.model)}</td>
-                        <td className="p-2 truncate max-w-[120px] text-muted-foreground" title={record.path}>{record.path}</td>
-                        <td className="p-2 text-right text-muted-foreground">{record.inputTokens.toLocaleString()}</td>
-                        <td className="p-2 text-right text-muted-foreground">{record.outputTokens.toLocaleString()}</td>
-                        <td className="p-2 text-right text-muted-foreground">{record.credits.toFixed(6)}</td>
+                  ))}
+                </tbody>
+              </table>
+              {!history.length && (
+                <p className="text-sm text-muted-foreground py-8 text-center">
+                  {isEn ? 'No retained details in this range.' : '该范围没有留存明细。'}
+                </p>
+              )}
+              <div className="flex gap-2 justify-end items-center text-xs">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!page}
+                  onClick={() => setPage(page - 1)}
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </Button>
+                {page + 1}/{pages}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={page + 1 >= pages}
+                  onClick={() => setPage(page + 1)}
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </Button>
+              </div>
+            </>
+          )}
+          {tab === 'model' && (
+            <table className="w-full text-xs">
+              <thead className="text-left">
+                <tr>
+                  <th>模型</th>
+                  <th>请求</th>
+                  <th>输入Tokens</th>
+                  <th>输出Tokens</th>
+                  <th>积分</th>
+                </tr>
+              </thead>
+              <tbody>
+                {models.map((row) => (
+                  <tr key={row.model} className="border-b">
+                    <td className="py-2">{row.model}</td>
+                    <td>{row.requests}</td>
+                    <td>{row.inputTokens}</td>
+                    <td>{row.outputTokens}</td>
+                    <td>{row.credits.toFixed(6)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {tab === 'daily' && (
+            <>
+              <svg
+                viewBox="0 0 800 150"
+                className="w-full h-40"
+                role="img"
+                aria-label="每日积分趋势"
+              >
+                <title>每日积分（UTC）</title>
+                {daily.map((row, index) => (
+                  <g key={row.date}>
+                    <rect
+                      x={(index * 780) / Math.max(daily.length, 1) + 10}
+                      y={125 - (row.credits / maximum) * 110}
+                      width={Math.max(1, 780 / Math.max(daily.length, 1) - 1)}
+                      height={(row.credits / maximum) * 110}
+                      className="fill-primary"
+                    >
+                      <title>
+                        {row.date}: {row.credits.toFixed(4)}
+                      </title>
+                    </rect>
+                    {index % Math.max(1, Math.ceil(daily.length / 8)) === 0 && (
+                      <text
+                        x={(index * 780) / daily.length + 10}
+                        y={145}
+                        fontSize="10"
+                        fill="currentColor"
+                      >
+                        {row.date.slice(5)}
+                      </text>
+                    )}
+                  </g>
+                ))}
+              </svg>
+              <table className="w-full text-xs">
+                <thead className="text-left">
+                  <tr>
+                    <th>日期UTC</th>
+                    <th>请求</th>
+                    <th>输入Tokens</th>
+                    <th>输出Tokens</th>
+                    <th>积分</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {daily
+                    .slice()
+                    .reverse()
+                    .map((row) => (
+                      <tr key={row.date} className="border-b">
+                        <td className="py-1.5">{row.date}</td>
+                        <td>{row.requests}</td>
+                        <td>{row.inputTokens}</td>
+                        <td>{row.outputTokens}</td>
+                        <td>{row.credits.toFixed(6)}</td>
                       </tr>
                     ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div className="flex items-center justify-center h-32 text-muted-foreground">
-                  {isEn ? 'No usage history yet' : '暂无用量记录'}
-                </div>
-              )}
-            </div>
+                </tbody>
+              </table>
+            </>
           )}
-
-          {/* 模型统计 */}
-          {activeTab === 'model' && (
-            <div className="space-y-4">
-              {modelStats.length > 0 ? (
-                modelStats.map((stat, idx) => (
-                  <div key={idx} className="bg-muted/30 rounded-lg p-4">
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="font-medium flex items-center gap-2">
-                        <Cpu className="h-4 w-4 text-primary" />
-                        {stat.model}
-                      </div>
-                      <Badge variant="secondary">{stat.requests} {isEn ? 'requests' : '次请求'}</Badge>
-                    </div>
-                    {/* 进度条 */}
-                    <div className="h-2 bg-muted rounded-full overflow-hidden mb-3">
-                      <div 
-                        className="h-full bg-primary transition-all"
-                        style={{ width: `${(stat.requests / maxModelRequests) * 100}%` }}
-                      />
-                    </div>
-                    <div className="grid grid-cols-3 gap-4 text-sm">
-                      <div>
-                        <span className="text-muted-foreground">{isEn ? 'Credits' : 'Credits'}:</span>
-                        <span className="ml-2 font-mono">{stat.credits.toFixed(4)}</span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground">{isEn ? 'Input' : '输入'}:</span>
-                        <span className="ml-2 font-mono">{stat.inputTokens.toLocaleString()}</span>
-                      </div>
-                      <div>
-                        <span className="text-muted-foreground">{isEn ? 'Output' : '输出'}:</span>
-                        <span className="ml-2 font-mono">{stat.outputTokens.toLocaleString()}</span>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <div className="flex items-center justify-center h-32 text-muted-foreground">
-                  {isEn ? 'No model statistics yet' : '暂无模型统计'}
-                </div>
-              )}
+          <details className="text-xs border rounded p-3">
+            <summary className="cursor-pointer">
+              {isEn ? 'Detail retention for all proxy Keys' : '全部反代Key的明细留存设置'}
+            </summary>
+            <div className="flex flex-wrap gap-3 items-end mt-3">
+              <label>
+                每Key最多条数
+                <input
+                  type="number"
+                  min={100}
+                  max={10000}
+                  className="block border rounded bg-background p-1 w-28"
+                  value={limit}
+                  onChange={(e) => setLimit(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                保留天数
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  className="block border rounded bg-background p-1 w-28"
+                  value={days}
+                  onChange={(e) => setDays(Number(e.target.value))}
+                />
+              </label>
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true)
+                  setError('')
+                  try {
+                    const result = await window.api.proxyUpdateConfig({
+                      apiKeyUsageHistoryLimit: limit,
+                      apiKeyUsageRetentionDays: days
+                    })
+                    if (!result.success) throw new Error(result.error)
+                    onOpenChange(false)
+                  } catch {
+                    setError('保存失败，条数须100–10000，天数须1–365。')
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+              >
+                保存
+              </Button>
             </div>
-          )}
-
-          {/* 每日统计 */}
-          {activeTab === 'daily' && (
-            <div className="space-y-4">
-              {dailyChartData.length > 0 ? (
-                <>
-                  {/* 简单柱状图 */}
-                  <div className="bg-muted/30 rounded-lg p-4">
-                    <div className="text-sm font-medium mb-4 flex items-center gap-2">
-                      <Coins className="h-4 w-4 text-primary" />
-                      {isEn ? 'Daily Credits (Last 7 Days)' : '每日 Credits（最近7天）'}
-                    </div>
-                    <div className="flex items-end gap-2 h-32">
-                      {dailyChartData.map((data, idx) => (
-                        <div key={idx} className="flex-1 flex flex-col items-center">
-                          <div 
-                            className="w-full bg-primary rounded-t transition-all hover:bg-primary/80"
-                            style={{ height: `${(data.credits / maxDailyCredits) * 100}%`, minHeight: '4px' }}
-                            title={`${data.credits.toFixed(4)} credits`}
-                          />
-                          <div className="text-xs text-muted-foreground mt-2">{data.date}</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* 每日详情表格 */}
-                  <table className="w-full text-sm">
-                    <thead className="bg-muted/50">
-                      <tr>
-                        <th className="text-left p-2 font-medium">{isEn ? 'Date' : '日期'}</th>
-                        <th className="text-right p-2 font-medium">{isEn ? 'Requests' : '请求数'}</th>
-                        <th className="text-right p-2 font-medium">Credits</th>
-                        <th className="text-right p-2 font-medium">{isEn ? 'Input' : '输入'}</th>
-                        <th className="text-right p-2 font-medium">{isEn ? 'Output' : '输出'}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="font-mono">
-                      {Object.entries(apiKey.usage.daily)
-                        .sort((a, b) => b[0].localeCompare(a[0]))
-                        .slice(0, 30)
-                        .map(([date, stats], idx) => (
-                          <tr key={idx} className="border-b border-muted/30 hover:bg-muted/30">
-                            <td className="p-2">{date}</td>
-                            <td className="p-2 text-right">{stats.requests}</td>
-                            <td className="p-2 text-right">{stats.credits.toFixed(4)}</td>
-                            <td className="p-2 text-right text-muted-foreground">{stats.inputTokens.toLocaleString()}</td>
-                            <td className="p-2 text-right text-muted-foreground">{stats.outputTokens.toLocaleString()}</td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                </>
-              ) : (
-                <div className="flex items-center justify-center h-32 text-muted-foreground">
-                  {isEn ? 'No daily statistics yet' : '暂无每日统计'}
-                </div>
-              )}
-            </div>
-          )}
+            <p className="mt-2 text-muted-foreground">
+              全库明细总上限50,000条；每日汇总保留一年；不清理累计用量或额度限制。
+            </p>
+          </details>
         </CardContent>
       </Card>
     </div>
   )
 }
-
-

@@ -11,6 +11,7 @@ import { userInfoFailure } from '../../src/main/accountProbe.ts'
 import { applyManagerTokenRotation } from '../../src/main/managerAccountRefresh.ts'
 import { inspectKiroCliRegistration, KiroCliRegistrationError, resolveKiroCliDatabasePath, writeKiroCliRegisteredToken } from '../../src/main/kiroCliStorage.ts'
 import { resolveIdentity } from '../../src/shared/authIdentity.ts'
+import { createAccountTrashGuard } from '../../src/main/accountTrashService.ts'
 
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
@@ -265,6 +266,7 @@ test('real refresh wrapper returns a completed rotation when account persistence
   const updates = []
   let released = false
   const context = vm.createContext({
+    assertManagedAccountNotTrashed: input => createAccountTrashGuard(data).assert(input),
     instanceAccountOwnership: { beginOperation: () => () => { released = true } },
     refreshSocialToken: async () => next, applyManagerTokenRotation,
     proxyServer: undefined,

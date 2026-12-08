@@ -28,6 +28,7 @@ function componentHarness(component, account, privacyMode = false) {
     privacyMode,
     maskEmail: email => privacyMode ? '********' : email,
     maskNickname: nickname => privacyMode ? '********' : nickname,
+    maskPrivateValue: (_field, value) => privacyMode ? '********' : value || '',
     updateAccount(id, update) { updates.push({ id, update }) }
   }
   const exports = {}
@@ -46,6 +47,7 @@ function componentHarness(component, account, privacyMode = false) {
       if (name === '@/store' || name === '@/store/accounts') return { useAccountsStore: () => store }
       if (name === '@/hooks/useTranslation') return { useTranslation: () => ({ t: key => key === 'common.unknown' ? 'Unknown' : key }) }
       if (name.includes('shared/accountSearch')) return require('../../src/shared/accountSearch.ts')
+      if (name.includes('shared/accountPrivacy')) return require('../../src/shared/accountPrivacy.ts')
       if (name === '@/lib/utils') return { cn: () => '' }
       if (name === './_helpers') return { getSubscriptionColor: () => '' }
       return {}
@@ -119,4 +121,21 @@ test('original account details are visible normally and fully masked in privacy 
   assert.ok(visible.includes('synthetic-source-account'), 'original account appears in the detail view')
   const masked = JSON.stringify(componentHarness('AccountDetailDialog', original, true).render())
   assert.equal(masked.includes('synthetic-source-account'), false, 'privacy mode hides the original account in all rendered properties')
+})
+
+test('notes edit as metadata without credential verification and are hidden by privacy mode', () => {
+  const original = { ...account(), notes: 'Synthetic private purpose' }
+  const harness = componentHarness('EditAccountDialog', original)
+  harness.render(); harness.runEffects()
+  const editor = findNode(harness.render(), node => node.type === 'textarea' && node.props.id === 'account-notes')
+  assert.equal(editor.props.value, 'Synthetic private purpose')
+  editor.props.onChange({ target: { value: ' Updated private purpose ' } })
+  const save = findNode(harness.render(), node => node.props?.children === 'Save Changes')
+  save.props.onClick()
+  assert.equal(harness.updates[0].update.notes, 'Updated private purpose')
+  assert.equal(harness.verificationCalls, 0)
+  const visible = JSON.stringify(componentHarness('AccountDetailDialog', original, false).render())
+  const hidden = JSON.stringify(componentHarness('AccountDetailDialog', original, true).render())
+  assert.equal(visible.includes(original.notes), true)
+  assert.equal(hidden.includes(original.notes), false)
 })

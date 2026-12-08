@@ -1,6 +1,22 @@
 import type { BackgroundAccountResult, AccountCredentialsUpdate } from '../shared/accountCheckResult'
 import type { AccountModelInfo } from '../shared/modelCatalog'
 import type { ClientSwitchApi } from '../shared/clientSwitch'
+import type { AccountTrashApi } from '../shared/accountTrash'
+import type { OfficialKeysApi } from '../shared/officialApiKeys'
+import type { ClientIntegrationApi, ProxyClientTarget, ProxyClientModel, ProxyClientConfigResult } from '../shared/clientIntegration'
+import type { OutboundAuditApi } from '../shared/outboundAudit'
+import type { KiroDeviceApi } from '../shared/kiroDeviceIds'
+import type { KeyGatewayApi } from '../shared/keyGateway'
+import type { PortalBrowserApi } from '../shared/accountPortal'
+import type { NetworkExitResult } from '../shared/networkExit'
+import type { BackupPlanApi } from '../shared/backupPlan'
+import type { AccountPrivacyPreferences } from '../shared/accountPrivacy'
+import type { AccountListFilter, AccountListSort } from '../shared/accountListControls'
+import type { AccountUsageHistoryApi } from '../shared/accountUsageHistory'
+import type { ScheduledBackupRestoreApi } from '../shared/scheduledBackupRestore'
+import type { AccountLivenessApi } from '../shared/accountLiveness'
+import type { LocalEndpointTesterApi } from '../shared/localEndpointTester'
+import type { RefreshTaskApi, RefreshTaskTrigger } from '../shared/refreshTasks'
 import type { ClientModelRepairApi } from '../shared/clientModelRepair'
 import type { ModelPreferencesResult, ModelPreferencesWrite } from '../shared/modelPreferences'
 import type { LogPage } from '../shared/logHistory'
@@ -30,6 +46,9 @@ interface AccountData {
   autoRefreshSyncInfo?: boolean
   statusCheckInterval: number
   privacyMode?: boolean
+  privacyFields?: AccountPrivacyPreferences
+  accountFilter?: AccountListFilter
+  accountSort?: AccountListSort
   usagePrecision?: boolean
   proxyEnabled?: boolean
   proxyUrl?: string
@@ -164,7 +183,14 @@ interface StatusResult {
   error?: { message: string; code?: string }
 }
 
-interface KiroApi {
+interface KiroApi extends AccountUsageHistoryApi, BackupPlanApi, RefreshTaskApi, OutboundAuditApi, AccountLivenessApi, LocalEndpointTesterApi, KiroDeviceApi, ScheduledBackupRestoreApi {
+  accountTrash: AccountTrashApi
+  officialKeys: OfficialKeysApi
+  onShowOfficialKeyResults(callback: () => void): () => void
+  keyGateway: KeyGatewayApi
+  accountPortal: PortalBrowserApi
+  getNetworkExitInfo(): Promise<NetworkExitResult>
+  clientIntegration: ClientIntegrationApi
   clientSwitch: ClientSwitchApi
   clientModelRepair: ClientModelRepairApi
   getWindowVisibility: () => Promise<WindowVisibilityState>
@@ -195,7 +221,7 @@ interface KiroApi {
       accessToken?: string
       provider?: string
     }
-  }>, concurrency?: number, syncInfo?: boolean) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>
+  }>, concurrency?: number, syncInfo?: boolean, trigger?: RefreshTaskTrigger) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>
   onBackgroundRefreshProgress: (callback: (data: { completed: number; total: number; success: number; failed: number }) => void) => () => void
   onBackgroundRefreshResult: (callback: (data: BackgroundAccountResult) => void) => () => void
   
@@ -216,7 +242,7 @@ interface KiroApi {
       provider?: string
     }
     idp?: string
-  }>, concurrency?: number) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>
+  }>, concurrency?: number, trigger?: RefreshTaskTrigger) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>
   onBackgroundCheckProgress: (callback: (data: { completed: number; total: number; success: number; failed: number }) => void) => () => void
   onBackgroundCheckResult: (callback: (data: BackgroundAccountResult) => void) => () => void
   
@@ -296,6 +322,8 @@ interface KiroApi {
 
   // 文件操作
   exportToFile: (data: string, filename: string) => Promise<boolean>
+  exportBinaryFile: (data: Uint8Array, filename: string) => Promise<boolean>
+  importFromFiles: () => Promise<Array<{ name: string; content?: string; format: string; error?: string }> | null>
   importFromFile: () => Promise<{ content: string; format: string } | null>
 
   // 验证凭证并获取账号信息
@@ -507,6 +535,7 @@ interface KiroApi {
   checkForUpdates: () => Promise<{ hasUpdate: boolean; version?: string; error?: string; state: AppUpdateState }>
   checkForUpdatesManual: () => Promise<{ hasUpdate: boolean; currentVersion: string; latestVersion?: string; error?: string; state: AppUpdateState }>
   downloadUpdate: () => Promise<UpdateActionResult>
+  cancelDownloadUpdate: () => Promise<UpdateActionResult>
   installUpdate: () => Promise<UpdateActionResult>
   showAppUpdateDialog: () => void
   confirmAppUpdateSave: (requestId: string, success: boolean) => void
@@ -637,7 +666,7 @@ interface KiroApi {
   // 获取可用模型列表
   proxyGetModels: () => Promise<{ success: boolean; error?: string; models: AccountModelInfo[]; fromCache?: boolean; accountId?: string }>
 
-  proxyConfigureClients: (input: { clients: Array<'claudeCode' | 'opencode' | 'codex' | 'gemini' | 'hermes' | 'openclaw'>; modelId: string; modelName?: string; models?: Array<{ id: string; name?: string; inputTypes?: string[]; maxInputTokens?: number | null; maxOutputTokens?: number | null }> }) => Promise<{ success: boolean; error?: string; proxyOrigin: string; openaiBaseUrl: string; results: Array<{ client: 'claudeCode' | 'opencode' | 'codex' | 'gemini' | 'hermes' | 'openclaw'; success: boolean; paths: string[]; backupPaths: string[]; error?: string }> }>
+  proxyConfigureClients: (input: { clients: ProxyClientTarget[]; modelId: string; modelName?: string; models?: ProxyClientModel[] }) => Promise<{ success: boolean; error?: string; proxyOrigin: string; openaiBaseUrl: string; results: ProxyClientConfigResult[] }>
 
   // 获取账户可用模型列表
   accountGetModels: (accessToken: string, region?: string, profileArn?: string, machineId?: string, provider?: string, authMethod?: string, accountId?: string) => Promise<{ success: boolean; error?: string; models: AccountModelInfo[] }>

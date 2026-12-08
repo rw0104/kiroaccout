@@ -3,7 +3,8 @@ import { Button, Card, CardContent, CardHeader, CardTitle } from '../ui'
 import { useAccountsStore } from '@/store/accounts'
 import { useTranslation } from '@/hooks/useTranslation'
 import type { AccountGroup } from '@/types/account'
-import { X, Plus, Edit2, Trash2, Users, Check, FolderOpen } from 'lucide-react'
+import { X, Plus, Edit2, Trash2, Users, Check, FolderOpen, GripVertical, ArrowUp, ArrowDown } from 'lucide-react'
+import { reorderGroupIds } from '../../../../shared/accountListControls'
 
 interface GroupManageDialogProps {
   isOpen: boolean
@@ -11,7 +12,8 @@ interface GroupManageDialogProps {
 }
 
 export function GroupManageDialog({ isOpen, onClose }: GroupManageDialogProps): React.ReactNode {
-  const { groups, accounts, addGroup, updateGroup, removeGroup, moveAccountsToGroup } = useAccountsStore()
+  const { groups, accounts, addGroup, updateGroup, removeGroup, moveAccountsToGroup, reorderGroups, maskPrivateValue, maskEmail } = useAccountsStore()
+  const [draggedGroup, setDraggedGroup] = useState<string | null>(null)
   const { t } = useTranslation()
   const isEn = t('common.unknown') === 'Unknown'
 
@@ -171,10 +173,12 @@ export function GroupManageDialog({ isOpen, onClose }: GroupManageDialogProps): 
 
           {/* 分组列表 */}
           <div className="space-y-2">
-            {groupList.map((group) => (
+            {groupList.map((group, index) => (
               <div
                 key={group.id}
-                className="p-3 border rounded-lg hover:bg-muted/30 transition-colors"
+                className={`p-3 border rounded-lg hover:bg-muted/30 transition-colors ${draggedGroup === group.id ? 'opacity-50 border-primary' : ''}`}
+                onDragOver={event => { if (draggedGroup && draggedGroup !== group.id) event.preventDefault() }}
+                onDrop={event => { event.preventDefault(); if (draggedGroup) reorderGroups(reorderGroupIds(groupList.map(item => item.id), draggedGroup, group.id)); setDraggedGroup(null) }}
               >
                 {editingId === group.id ? (
                   // 编辑模式
@@ -218,7 +222,7 @@ export function GroupManageDialog({ isOpen, onClose }: GroupManageDialogProps): 
                         className="w-4 h-4 rounded"
                         style={{ backgroundColor: group.color || '#3b82f6' }}
                       />
-                      <span className="font-medium">{group.name}</span>
+                      <span className="font-medium">{maskPrivateValue('group', group.name)}</span>
                       <span className="text-sm text-muted-foreground">- 选择要添加的账号</span>
                     </div>
                     
@@ -232,7 +236,7 @@ export function GroupManageDialog({ isOpen, onClose }: GroupManageDialogProps): 
                               key={acc.id}
                               className="inline-flex items-center gap-1 px-2 py-0.5 bg-primary/10 text-primary rounded text-xs"
                             >
-                              {acc.email}
+                              {maskEmail(acc.email)}
                               <button
                                 onClick={() => handleAssignAccounts(undefined, [acc.id])}
                                 className="hover:text-destructive"
@@ -257,7 +261,7 @@ export function GroupManageDialog({ isOpen, onClose }: GroupManageDialogProps): 
                               onClick={() => handleAssignAccounts(group.id, [acc.id])}
                               className="px-2 py-0.5 bg-muted hover:bg-primary/20 rounded text-xs transition-colors"
                             >
-                              {acc.email}
+                              {maskEmail(acc.email)}
                             </button>
                           ))}
                         </div>
@@ -273,23 +277,26 @@ export function GroupManageDialog({ isOpen, onClose }: GroupManageDialogProps): 
                 ) : (
                   // 显示模式
                   <div className="flex items-center gap-3">
+                    <button type="button" draggable aria-label={isEn ? 'Drag group to reorder' : '拖动调整分组顺序'} title={isEn ? 'Drag group to reorder' : '拖动调整分组顺序'} className="cursor-grab touch-none rounded p-1 text-muted-foreground hover:bg-muted active:cursor-grabbing" onDragStart={event => { setDraggedGroup(group.id); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', group.id) }} onDragEnd={() => setDraggedGroup(null)}><GripVertical className="h-4 w-4" /></button>
                     <div
                       className="w-4 h-4 rounded shrink-0"
                       style={{ backgroundColor: group.color || '#3b82f6' }}
                     />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="font-medium truncate">{group.name}</span>
+                        <span className="font-medium truncate">{maskPrivateValue('group', group.name)}</span>
                         <span className="text-xs text-muted-foreground flex items-center gap-1">
                           <Users className="h-3 w-3" />
                           {getGroupAccountCount(group.id)}
                         </span>
                       </div>
                       {group.description && (
-                        <p className="text-xs text-muted-foreground truncate">{group.description}</p>
+                        <p className="text-xs text-muted-foreground truncate">{maskPrivateValue('notes', group.description)}</p>
                       )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      <Button size="icon" variant="ghost" className="h-7 w-7" disabled={index === 0} title={isEn ? 'Move up' : '上移'} aria-label={isEn ? 'Move up' : '上移'} onClick={() => reorderGroups(reorderGroupIds(groupList.map(item => item.id), group.id, groupList[index - 1].id))}><ArrowUp className="h-3.5 w-3.5" /></Button>
+                      <Button size="icon" variant="ghost" className="h-7 w-7" disabled={index === groupList.length - 1} title={isEn ? 'Move down' : '下移'} aria-label={isEn ? 'Move down' : '下移'} onClick={() => { const ids = groupList.map(item => item.id); [ids[index], ids[index + 1]] = [ids[index + 1], ids[index]]; reorderGroups(ids) }}><ArrowDown className="h-3.5 w-3.5" /></Button>
                       <Button
                         variant="ghost"
                         size="icon"

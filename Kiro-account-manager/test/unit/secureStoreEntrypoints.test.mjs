@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import * as secureStore from '../../src/main/secureStore.ts'
 import { openSecureStoreForStartup, SecureStoreRecoveryCancelled } from '../../src/main/secureStoreRecovery.ts'
+import { createAccountTrashGuard } from '../../src/main/accountTrashService.ts'
 
 const require = createRequire(import.meta.url)
 const ts = require('typescript')
@@ -127,6 +128,8 @@ function startupHarness({ directory, safeStorage, choose, openDirectory = async 
   const calls = [], prompts = [], errors = []
   const context = vm.createContext({
     openSecureStoreForStartup,
+    createAccountTrashGuard,
+    accountTrashGuard: createAccountTrashGuard(undefined),
     SecureStoreRecoveryCancelled,
     SecureStoreError: secureStore.SecureStoreError,
     safeStorage,

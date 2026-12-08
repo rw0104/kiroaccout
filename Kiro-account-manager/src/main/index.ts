@@ -1,6 +1,41 @@
 import { accountProbeFailure, userInfoFailure, preserveRefreshStatus, type AccountProbeFailure } from './accountProbe'
+import { AccountTrashService, reconcileAccountTrashSnapshot, createAccountTrashGuard } from './accountTrashService'
+import { AccountUsageHistoryService } from './accountUsageHistory'
+import { registerLocalDataIpc } from './ipc/localData'
+import { RefreshTaskService } from './refreshTasks'
+import { registerRefreshTaskIpc } from './ipc/refreshTasks'
+import { AccountLivenessService } from './accountLiveness'
+import { registerAccountLivenessIpc } from './ipc/accountLiveness'
+import { LocalEndpointTester } from './localEndpointTester'
+import { registerLocalEndpointTesterIpc } from './ipc/localEndpointTester'
+import type { RefreshTaskTrigger } from '../shared/refreshTasks'
+import { BackupPlanService } from './backupPlan'
+import { ScheduledBackupRestoreService, SCHEDULED_RESTORE_KEYS } from './scheduledBackupRestore'
+import { registerScheduledBackupRestoreIpc } from './ipc/scheduledBackupRestore'
+import { OfficialKeysService, OfficialKeyError } from './officialApiKeys'
+import { ManagedShutdownGate, ManagedShutdownCancelled, ManagedShutdownBusy } from './managedShutdown'
+import { OfficialKeyRefreshController, registerOfficialKeyRefreshIpc } from './officialKeyRefresh'
+import { registerOfficialKeysIpc } from './ipc/officialApiKeys'
+import { initializeClientIntegration } from './proxy/clientConfig'
+import { launchManagedClient, isManagedClientRunning } from './clientLauncher'
+import { clientModelsFromCatalog, clientConfigurationAccess } from '../shared/clientIntegration'
+import { createKiroDeviceHost } from './kiroDeviceHost'
+import { KeyGatewayService } from './keyGateway'
+import { GatewaySettingsManager } from './keyGatewaySettings'
+import { KeyGatewayUsageStore } from './keyGatewayUsage'
+import { inspectGatewayInstallation } from './keyGatewayCompatibility'
+import { registerKeyGatewayIpc } from './ipc/keyGateway'
+import { queryNetworkExit } from './networkExit'
+import { createElectronAccountPortal } from './accountPortalElectron'
+import type { AccountPortalBrowser } from './accountPortal'
+import { resolvePortalSessionBootstrap, type PortalBrowserSettings } from '../shared/accountPortal'
+import { resolveKiroSettingsPath } from './kiroSettingsPath'
+import type { KiroDeviceSnapshot } from '../shared/kiroDeviceIds'
+import { OutboundAuditService, observeNodeOutbound } from './outboundAudit'
+import { createXlsxBytes } from '../shared/xlsxExport'
+import type { OutboundQuery } from '../shared/outboundAudit'
 import { resolveAccountProxyUrl } from './accountProxyBinding'
-import { app, shell, BrowserWindow, ipcMain, dialog, globalShortcut, safeStorage, autoUpdater as nativeAutoUpdater } from 'electron'
+import { app, shell, BrowserWindow, WebContentsView, ipcMain, dialog, globalShortcut, safeStorage, clipboard, session as electronSession, autoUpdater as nativeAutoUpdater } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import * as machineIdModule from './machineId'
 import { join } from 'path'
@@ -18,7 +53,7 @@ import {
   type KProxyConfig,
   type DeviceIdMapping
 } from './kproxy'
-import { fetchKiroModels, fetchSubscriptionToken, fetchAvailableSubscriptions, setUserPreference, setUseKProxyForApiInProxy, setLogStreamEvents, setPayloadSizeLimitKB, setTokenBufferReserve, setEnableTokenBufferReserve, callKiroApi, fetchEnterpriseProfileArn, setProfileArnPersistCallback, setAgentMode } from './proxy/kiroApi'
+import { fetchKiroModels, fetchSubscriptionToken, fetchAvailableSubscriptions, setUserPreference, setUseKProxyForApiInProxy, setLogStreamEvents, setPayloadSizeLimitKB, setTokenBufferReserve, setEnableTokenBufferReserve, fetchEnterpriseProfileArn, setProfileArnPersistCallback, setAgentMode } from './proxy/kiroApi'
 import {
   writeKiroAuthTokenFile,
   readMatchingKiroAuthToken,
@@ -33,7 +68,6 @@ import {
   resolveProfileArnForWrite,
   KIRO_AUTH_TOKEN_PATH
 } from './kiroAuthSync'
-import { openaiToKiro } from './proxy/translator'
 import { getSystemProxy, safeCreateProxyAgent, getSharedProxyAgent, getSharedProxyRouteId, closeSharedProxyAgents } from './proxy/systemProxy'
 import { proxyLogStore, interceptConsole } from './proxy/logger'
 import { registerIPCHandlers as registerRegistrationHandlers } from './registration/ipc-handlers'
@@ -56,7 +90,7 @@ import { registerKiroInstanceIpc } from './ipc/kiroInstances'
 import { normalizeTimestamp, normalizeCredentialRecord } from '../shared/accountImport'
 import { parseAccountUsage, normalizeUsageDate, type ParsedAccountUsage } from '../shared/accountUsage'
 import { normalizeSubscriptionType } from '../shared/accountSubscription'
-import { requestControlPlane, ControlPlaneError } from './kiroControlPlane'
+import { requestControlPlane, ControlPlaneError, type ControlPlaneIdentity } from './kiroControlPlane'
 import { SwitchHandoffStore } from './switchHandoff'
 import { inspectKiroCliRegistration, KiroCliRegistrationError, resolveKiroCliDatabasePath, writeKiroCliRegisteredToken } from './kiroCliStorage'
 import { ClientAccessProjectionService, type ManagerAccessSnapshot, type ClientAccessProjectionBinding } from './clientAccessProjection'
@@ -73,11 +107,12 @@ import { KiroModelPreferencesService, ModelPreferencesError, type ModelPreferenc
 import type { ModelPreferencesWrite } from '../shared/modelPreferences'
 import { normalizeProvider, resolveIdentity } from '../shared/authIdentity'
 import { AppUpdateController, UpdatePreparationError, type UpdatePreparationErrorCode, type AppUpdateState, type UpdateEngine } from './appUpdater'
+import { PlatformUpdateEngine } from './platformUpdater'
 import { randomUUID } from 'node:crypto'
 import { TokenRefreshService, refreshFailureDiagnostic, type AuthRefreshResult } from './authRefresh'
 import { LoginSessionManager } from './loginSessions'
 import { getKiroSocialUserAgent, KIRO_LEGACY_IDENTITY } from '../shared/kiroClientCompatibility'
-import { SecureStoreError } from './secureStore'
+import { SecureStoreError, systemEncryptionAvailable } from './secureStore'
 import { openSecureStoreForStartup, SecureStoreRecoveryCancelled } from './secureStoreRecovery'
 import {
   createTray,
@@ -127,18 +162,35 @@ function prepareUpdateInstall(): Promise<void> {
 function setupAutoUpdater(): void {
   if (appUpdateController) return
   autoUpdater.setFeedURL({ provider: 'github', owner: 'rw0104', repo: 'kiroaccout' })
+  const platformUpdater = process.platform === 'darwin' || process.platform === 'linux' ? new PlatformUpdateEngine({
+    platform: process.platform, arch: process.arch, cacheDirectory: join(app.getPath('userData'), 'verified-updates'),
+    executablePath: process.execPath, appImagePath: process.platform === 'linux' ? process.env.APPIMAGE : undefined,
+    quit: () => app.quit(), fetch: (input, init) => fetchWithAppProxy(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init ?? {})
+  }) : undefined
   appUpdateController = new AppUpdateController({
-    updater: autoUpdater as unknown as UpdateEngine,
-    enabled: app.isPackaged && process.platform === 'win32',
+    updater: platformUpdater ?? autoUpdater as unknown as UpdateEngine,
+    enabled: app.isPackaged && ['win32', 'darwin', 'linux'].includes(process.platform),
     currentVersion: app.getVersion(),
     notify: publishUpdateState,
-    prepareInstall: prepareUpdateInstall,
+    prepareInstall: async () => {
+      try {
+        await managedShutdownGate.prepare('update', async () => {
+          if (keyGatewayService?.needsShutdown()) await keyGatewayService.stop()
+          await prepareUpdateInstall()
+        })
+      } catch (error) {
+        if (error instanceof ManagedShutdownCancelled) throw new UpdatePreparationError('user-cancelled')
+        if (error instanceof ManagedShutdownBusy) throw new UpdatePreparationError('shutdown-pending')
+        throw error
+      }
+    },
     beforeInstall: () => {
       updatePoolWasRunning = !!mainPoolRefreshTimer
       stopMainPoolTokenRefresh()
       isQuitting = true
     },
     installFailed: () => {
+      managedShutdownGate.resume()
       isQuitting = false
       if (updatePoolWasRunning) startMainPoolTokenRefresh()
       updatePoolWasRunning = false
@@ -528,6 +580,7 @@ function initProxyServer(): ProxyServer {
   )
 
   // P1-6 注入 webhook 触发器：让反代关键事件（封号 / 全员配额耗尽 / 限流）能推送通知
+  proxyServer.setOfficialKeyProvider(() => officialKeysService?.upstream() ?? [])
   proxyServer.setWebhookTrigger((event, payload) => {
     // 通过 IPC 转发到 renderer，由 useWebhookStore.triggerEvent 实际发送
     mainWindow?.webContents.send('proxy-webhook-trigger', { event, payload })
@@ -723,7 +776,10 @@ async function refreshTokenByMethod(
   manualRetry: boolean = false
 ): Promise<OidcRefreshResult> {
   let release: (() => void) | undefined
-  try { release = instanceAccountOwnership.beginOperation({ refreshToken: token }) }
+  try {
+    assertManagedAccountNotTrashed({ refreshToken: token })
+    release = instanceAccountOwnership.beginOperation({ refreshToken: token })
+  }
   catch (error) { return { success: false, error: error instanceof InstanceOwnershipError ? error.message : '无法确认账户的刷新归属，请检查账户状态。' } }
   try {
   const proxyRotationAccounts = proxyServer?.getAccountPool().getAllAccounts()
@@ -1297,10 +1353,80 @@ const PROTOCOL_PREFIX = 'kiro'
 let store: {
   get: (key: string, defaultValue?: unknown) => unknown
   set: (key: string, value: unknown) => void
+  setMany: (entries: Record<string, unknown>) => void
   path: string
 } | null = null
 
+let accountTrashGuard = createAccountTrashGuard(undefined)
+function assertManagedAccountNotTrashed(input: { accountId?: string; accessToken?: string; refreshToken?: string }): void {
+  accountTrashGuard.assert(input)
+}
+
 const switchHandoffs = new SwitchHandoffStore()
+let officialKeysService: OfficialKeysService | undefined
+let keyGatewayService: KeyGatewayService | undefined
+let gatewayQuitPending = false
+let accountPortalBrowser: AccountPortalBrowser | undefined
+const managedShutdownGate = new ManagedShutdownGate({
+  keys: () => officialKeysService,
+  confirmDiscard: async (state, purpose) => {
+    const choice = await dialog.showMessageBox({ type: 'warning', title: '官方 Key 创建结果尚未处理',
+      message: `还有 ${state.unsaved} 个未保存的完整 Key，以及 ${state.uncertain} 个结果未知的创建请求。`,
+      detail: '完整 Key 只返回一次。可以返回“官方 API Key”保存结果；继续会放弃尚未保存的结果。未知请求应到官方列表核对，不要重复创建。',
+      buttons: ['返回保存结果', purpose === 'update' ? '放弃结果并继续更新' : '放弃结果并退出'], defaultId: 0, cancelId: 0, noLink: true })
+    if (choice.response === 1) return true
+    if (!mainWindow || mainWindow.isDestroyed()) createWindow()
+    else { mainWindow.show(); mainWindow.focus(); mainWindow.webContents.send('show-official-key-results') }
+    return false
+  }
+})
+
+async function withManagedAccountIdentity<T>(accountId: string, work: (identity: ControlPlaneIdentity) => Promise<T>): Promise<T> {
+  await initStore()
+  const read = () => (store!.get('accountData') as { accounts?: Record<string, { id: string; idp?: string; profileArn?: string; credentials: {
+    accessToken?: string; refreshToken?: string; expiresAt?: number; clientId?: string; clientSecret?: string;
+    clientSecretExpiresAt?: number; provider?: string; authMethod?: string; region?: string; profileArn?: string
+  } }> } | undefined)?.accounts?.[accountId]
+  let account = read()
+  if (!account || account.id !== accountId) throw new OfficialKeyError('account_not_found', '账户已不存在，请刷新列表。')
+  const validateIdentity = (current: NonNullable<ReturnType<typeof read>>) => {
+    const credentials = current.credentials
+    if (!credentials || typeof credentials !== 'object') throw new OfficialKeyError('invalid_identity', '账户身份资料不完整，请重新授权。')
+    const provider = normalizeProvider(credentials.provider), idp = normalizeProvider(current.idp)
+    if (provider === null || idp === null || (provider && idp && provider !== idp)) {
+      throw new OfficialKeyError('identity_conflict', '账户的登录提供商资料不一致，请核对并重新授权后再操作。')
+    }
+    const resolved = resolveIdentity({ provider: credentials.provider, idp: current.idp, authMethod: credentials.authMethod,
+      hasClientCredentials: !!(credentials.clientId && credentials.clientSecret) })
+    if (!resolved.ok) throw new OfficialKeyError('invalid_identity', '账户的登录方式与提供商不匹配，请重新授权后再操作。')
+    if ([current.profileArn, credentials.profileArn].some(value => value != null && typeof value !== 'string')) {
+      throw new OfficialKeyError('invalid_profile', '账户配置标识格式无效，请重新授权后再操作。')
+    }
+    const topProfile = current.profileArn?.trim(), credentialProfile = credentials.profileArn?.trim()
+    if (topProfile && credentialProfile && topProfile !== credentialProfile) {
+      throw new OfficialKeyError('profile_conflict', '账户的两处配置标识不一致，未执行操作；请核对目标组织并重新授权。')
+    }
+    return { provider: resolved.provider, authMethod: resolved.authMethod, profileArn: credentialProfile || topProfile }
+  }
+  let identity = validateIdentity(account)
+  assertManagedAccountNotTrashed({ accountId, ...account.credentials })
+  const release = instanceAccountOwnership.beginOperation({ accountId, ...account.credentials })
+  try {
+    let credentials = account.credentials
+    if (!credentials.accessToken || !credentials.expiresAt || credentials.expiresAt <= Date.now() + 60000) {
+      if (!credentials.refreshToken) throw new OfficialKeyError('reauthorization_required', '请先重新授权该账户。')
+      const result = await refreshTokenByMethod(credentials.refreshToken, credentials.clientId || '', credentials.clientSecret || '',
+        credentials.region, identity.authMethod, resolveAccountProxyUrl(store!.get('accountData'), accountId), credentials.clientSecretExpiresAt)
+      if (!result.success || !result.accessToken || result.persistenceError) throw new OfficialKeyError('refresh_failed', '账户续期或保存未完成，请先在账户管理中处理。')
+      account = read()
+      if (!account || account.id !== accountId) throw new OfficialKeyError('account_not_found', '账户状态已变化，请重试。')
+      identity = validateIdentity(account)
+      credentials = account.credentials
+    }
+    if (!credentials.accessToken) throw new OfficialKeyError('reauthorization_required', '账户缺少有效访问凭据。')
+    return await work({ accessToken: credentials.accessToken, ...identity, region: credentials.region })
+  } finally { release() }
+}
 
 const instanceAccountOwnership = new InstanceAccountOwnership({
   records: () => store?.get('kiroInstances'),
@@ -1426,7 +1552,9 @@ function setupClientSwitching(): void {
     account: getClientProjectionAccess, runtime: target => runtimes.get(target), projection, bindings,
     // ClientRuntimeRegistry prefixes each authentication domain with its client target.
     independentAuthDomains: true,
-    inspectModels: () => modelActions.readiness(),
+    inspectModels: runtime => process.platform === 'darwin' && runtime.version === '0.14.2'
+      ? Promise.resolve({ status: 'upstream-fixed', ready: true, canRepair: false, canRestore: false, version: runtime.version,
+        message: '此版本使用官方原生模型目录，无需修复。', messageEn: 'This version uses the official native model catalog.' }) : modelActions.readiness(),
     beginModelOperation: target => {
       if (target !== 'crew') return () => {}
       if (modelMaintenance) throw new Error('model-maintenance')
@@ -1442,7 +1570,7 @@ function setupClientSwitching(): void {
         }
       }
     },
-    platformSupported: () => process.platform === 'win32',
+    platformSupported: () => process.platform === 'win32' || process.platform === 'darwin',
     beginOperation: accountId => instanceAccountOwnership.beginOperation({ accountId })
   })
   registerClientSwitchIpc({
@@ -1450,9 +1578,9 @@ function setupClientSwitching(): void {
     trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined),
     service,
     chooseExecutable: async target => {
-      if (process.platform !== 'win32') return { success: false, message: '此版本的 CLI/Crew 连接目前仅支持 Windows。' }
+      if (process.platform !== 'win32' && process.platform !== 'darwin') return { success: false, message: '此版本的 CLI/Crew 连接支持 Windows 和 macOS。' }
       if (!mainWindow) return { success: false, message: '主窗口不可用。' }
-      const selected = await dialog.showOpenDialog(mainWindow, { title: target === 'crew' ? '选择 KiroCrew.exe' : '选择 kiro-cli.exe',
+      const selected = await dialog.showOpenDialog(mainWindow, { title: target === 'crew' ? '选择 KiroCrew' : '选择 kiro-cli',
         properties: ['openFile'], filters: [{ name: 'Official Kiro client', extensions: process.platform === 'win32' ? ['exe'] : ['*'] }] })
       if (selected.canceled || selected.filePaths.length !== 1) return { success: false, canceled: true }
       await runtimes.configure(target, selected.filePaths[0])
@@ -1510,6 +1638,8 @@ function registerUnboundAccountHandler(channel: string, handler: Parameters<type
         accessToken: (account?.credentials ?? account)?.accessToken,
         refreshToken: (account?.credentials ?? account)?.refreshToken
       }
+      await initStore()
+      assertManagedAccountNotTrashed(input)
       release = instanceAccountOwnership.beginOperation(input)
       return await handler(event, ...args)
     } catch (error) {
@@ -1596,7 +1726,17 @@ async function initStore(): Promise<void> {
       },
       openDirectory: (location) => shell.openPath(location)
     })
-    store = storeInstance
+    accountTrashGuard = createAccountTrashGuard(storeInstance.get('accountData'))
+    store = { path: storeInstance.path, get: storeInstance.get, set: (key, value) => {
+      const nextGuard = key === 'accountData' ? createAccountTrashGuard(value) : undefined
+      storeInstance.set(key, value)
+      if (nextGuard) accountTrashGuard = nextGuard
+    }, setMany: entries => {
+      const nextGuard = Object.hasOwn(entries, 'accountData') ? createAccountTrashGuard(entries.accountData) : undefined
+      storeInstance.setMany(entries)
+      for (const key of Object.keys(entries)) pendingStoreWrites.delete(key)
+      if (nextGuard) { accountTrashGuard = nextGuard; lastSavedData = entries.accountData }
+    } }
 
     // 一次性迁移：清理 BuilderId 占位符 profileArn 等脏数据
     // 详见 migrateAccountDataIfNeeded 注释
@@ -1982,7 +2122,7 @@ type BackgroundRefreshAccount = {
 }
 /** background-batch-refresh 的核心实现（由 IPC 与主进程调度器共用）。在 whenReady 中赋值。 */
 let backgroundBatchRefreshImpl:
-  | ((accounts: BackgroundRefreshAccount[], concurrency?: number, syncInfo?: boolean) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>)
+  | ((accounts: BackgroundRefreshAccount[], concurrency?: number, syncInfo?: boolean, trigger?: RefreshTaskTrigger) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>)
   | null = null
 /** 正在刷新中的账号 ID 去重集合，渲染进程与主进程调度器共享，防止同一 refreshToken 被并发刷新。 */
 const poolRefreshInFlightIds = new Set<string>()
@@ -2078,7 +2218,7 @@ async function runMainPoolTokenRefreshTick(): Promise<void> {
     if (toRefresh.length === 0) return
     console.log(`[MainPoolRefresh] ${toRefresh.length} token(s) expiring within ${Math.round(leadMs / 60000)}min, refreshing...`)
     // syncInfo=false：仅刷 token；用量/订阅等信息同步由渲染进程定时器负责，避免主进程跑重活
-    await backgroundBatchRefreshImpl(toRefresh, concurrency, false)
+    await backgroundBatchRefreshImpl(toRefresh, concurrency, false, 'automatic')
   } catch (err) {
     console.warn('[MainPoolRefresh] tick failed:', err instanceof Error ? err.message : err)
   }
@@ -2104,6 +2244,7 @@ function stopMainPoolTokenRefresh(): void {
 // ============ 托盘相关变量 ============
 let traySettings: TraySettings = { ...defaultTraySettings }
 let isQuitting = false // 标记是否真正退出应用
+let exitFlushStarted = false
 
 // ============ 全局快捷键设置 ============
 let showWindowShortcut = process.platform === 'darwin' ? 'Command+Shift+K' : 'Ctrl+Shift+K'
@@ -2830,6 +2971,7 @@ app.whenReady().then(async () => {
       error: state.error, state }
   })
   ipcMain.handle('download-update', () => appUpdateController!.download())
+  ipcMain.handle('cancel-download-update', () => appUpdateController!.cancelDownload())
   ipcMain.handle('install-update', () => appUpdateController!.install())
   ipcMain.on('show-app-update-dialog', () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('show-app-update-dialog')
@@ -2970,117 +3112,291 @@ app.whenReady().then(async () => {
     }
   })
 
-  // IPC: 账号测活 —— 指定账号走反代逻辑（callKiroApi，与反代服务器同一底层调用）
-  // 给指定模型发一条测试消息，验证账号是否能正常返回，用于一键诊断"账号测活"功能
-  registerUnboundAccountHandler('diagnose:account-liveness', async (_event, params: {
-    account: {
-      id?: string
-      email?: string
-      accessToken?: string
-      refreshToken?: string
-      clientId?: string
-      clientSecret?: string
-      region?: string
-      authMethod?: 'social' | 'idc' | 'IdC' | 'external_idp'
-      provider?: string
-      profileArn?: string
-      machineId?: string
-      expiresAt?: number
-      proxyUrl?: string
+  const livenessService = new AccountLivenessService({
+    withIdentity: async (source, work) => {
+      if (source.kind === 'account') return withManagedAccountIdentity(source.id, identity => work({
+        ...identity, id: source.id, authMethod: identity.authMethod as ProxyAccount['authMethod'],
+        proxyUrl: resolveAccountProxyUrl(store?.get('accountData'), source.id)
+      }))
+      const key = officialKeysService?.upstream([source.id])[0]
+      if (!key) throw new Error('API Key 不存在或已停用。')
+      return work({ id: `official-key:${key.id}`, officialKeyId: key.id, accessToken: key.key, authMethod: 'api_key', region: key.region })
+    },
+    models: async (identity, source, signal) => source.kind === 'official-key'
+      ? (await officialKeysService!.models(source.id, signal)) : toAccountModels(await fetchKiroModels(identity, signal)),
+    fetch: (identity, url, init) => fetchWithAppProxy(url, init, identity.proxyUrl)
+  })
+  registerAccountLivenessIpc({ ipc: ipcMain, service: livenessService, ready: initStore,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
+  const endpointTester = new LocalEndpointTester({ state: () => {
+    const config = proxyServer?.getConfig()
+    const binding = proxyServer?.getLocalEndpointBinding()
+    return { running: !!binding, host: binding?.host ?? '127.0.0.1', port: binding?.port ?? 0,
+      tls: binding?.tls, tlsCertificate: binding?.certificate, apiKey: config?.apiKey, keys: config?.apiKeys }
+  } })
+  registerLocalEndpointTesterIpc({ ipc: ipcMain, service: endpointTester,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
+
+  const usageHistory = (): AccountUsageHistoryService => new AccountUsageHistoryService(store!, {
+    accountExists: id => !!(store?.get('accountData') as { accounts?: Record<string, unknown> } | undefined)?.accounts?.[id]
+  })
+  officialKeysService = new OfficialKeysService({
+    store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) },
+    withAccount: withManagedAccountIdentity,
+    onChanged: () => proxyServer?.synchronizeOfficialKeys(),
+    assertCanRemove: ids => { if (ids.some(id => keyGatewayService?.isUsingKey(id))) throw new Error('Key正在网关中使用，请先切换或停止网关。') },
+    onRemoved: ids => keyGatewayService?.removeKeyStatistics(ids),
+    fetch: (input, init) => fetchWithAppProxy(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init ?? {})
+  })
+  registerOfficialKeysIpc({ ipc: ipcMain, ready: initStore, service: officialKeysService,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
+  const gatewayStore = { get: (key: string) => store?.get(key), set: (key: string, value: unknown) => store!.set(key, value) }
+  keyGatewayService = new KeyGatewayService({
+    resolveKey: id => officialKeysService?.upstream([id])[0],
+    settings: new GatewaySettingsManager(resolveKiroSettingsPath(process.platform, os.homedir(), process.env), gatewayStore),
+    usage: new KeyGatewayUsageStore(gatewayStore),
+    fetch: (input, init) => fetchWithAppProxy(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init ?? {}),
+    inspectClient: async () => {
+      const roots: string[] = []
+      if (process.platform === 'win32') {
+        const discovery = await kiroInstallationDiscovery.discover()
+        if (discovery.candidates[0]) roots.push(join(discovery.candidates[0].path, '..', 'resources', 'app'))
+      } else if (process.platform === 'darwin') roots.push('/Applications/Kiro.app/Contents/Resources/app', join(os.homedir(), 'Applications/Kiro.app/Contents/Resources/app'))
+      else roots.push('/usr/share/kiro/resources/app', '/opt/Kiro/resources/app', '/opt/kiro/resources/app')
+      for (const root of roots) { const result = await inspectGatewayInstallation(root); if (result.version) return result }
+      return { supportsEndpointOverrides: false, reason: '未找到可核验的官方Kiro安装。' }
     }
-    model?: string
-    message?: string
-    timeoutMs?: number
-  }) => {
-    const acc = params?.account
-    const model = (params?.model || 'claude-sonnet-4.5').trim()
-    const message = (params?.message || 'Hi, reply with "pong" only.').trim()
-    const timeoutMs = params?.timeoutMs ?? 45000
-    const start = Date.now()
-
-    if (!acc || !acc.accessToken) {
-      return { success: false, error: '账号缺少 accessToken', latencyMs: 0 }
+  })
+  registerKeyGatewayIpc({ ipc: ipcMain, ready: initStore, service: keyGatewayService,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
+  const clientIntegration = initializeClientIntegration({
+    home: os.homedir(), appData: app.getPath('appData'),
+    localAppData: process.env.LOCALAPPDATA || join(os.homedir(), 'AppData', 'Local'),
+    userData: app.getPath('userData'), platform: process.platform, env: { ...process.env },
+    sealBackup: value => {
+      if (!systemEncryptionAvailable(safeStorage, process.platform)) throw new Error('系统安全存储不可用')
+      return safeStorage.encryptString(value)
+    },
+    openBackup: bytes => {
+      if (!systemEncryptionAvailable(safeStorage, process.platform)) throw new Error('系统安全存储不可用')
+      return safeStorage.decryptString(bytes)
+    },
+    launch: launchManagedClient,
+    isRunning: isManagedClientRunning,
+    selectExecutable: async () => {
+      const selected = await dialog.showOpenDialog(mainWindow!, { title: '选择客户端可执行文件', properties: ['openFile'],
+        ...(process.platform === 'win32' ? { filters: [{ name: '可执行文件', extensions: ['exe', 'cmd', 'bat'] }] } : {}) })
+      return selected.canceled ? undefined : selected.filePaths[0]
     }
-
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
-    try {
-      // 1) Token 即将过期/已过期 → 先刷新（走账号绑定代理）
-      let accessToken = acc.accessToken
-      const needsRefresh = acc.expiresAt ? (acc.expiresAt - Date.now() < 60_000) : false
-      if (needsRefresh && acc.refreshToken) {
-        try {
-          const r = await refreshTokenByMethod(
-            acc.refreshToken,
-            acc.clientId || '',
-            acc.clientSecret || '',
-            acc.region || 'us-east-1',
-            acc.authMethod,
-            acc.proxyUrl
-          )
-          if (r.success && r.accessToken) accessToken = r.accessToken
-        } catch { /* 刷新失败则用原 token 尝试，让真实错误暴露出来 */ }
+  })
+  for (const [channel, action] of Object.entries({
+    'client-integration:models': async () => {
+      try {
+        const server = initProxyServer(), access = clientConfigurationAccess(server.getConfig())
+        const catalog = await server.getAvailableModels(undefined, access.id)
+        return { success: true, models: catalog.models }
+      } catch { return { success: false, models: [], error: '当前上游来源和代理Key范围未返回可用模型，请检查凭据与选择范围。' } }
+    },
+    'client-integration:detect': () => clientIntegration.detect(),
+    'client-integration:restore': (target: ProxyClientTarget) => clientIntegration.restore(target),
+    'client-integration:launch': (target: ProxyClientTarget) => clientIntegration.launch(target),
+    'client-integration:select-executable': (target: ProxyClientTarget) => clientIntegration.selectExecutable(target)
+  })) ipcMain.handle(channel, async (event, target) => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    return action(target)
+  })
+  const trashService = new AccountTrashService({
+    readData: () => store?.get('accountData') ?? { accounts: {}, groups: {}, tags: {} },
+    writeData: data => { store!.set('accountData', data); pendingStoreWrites.delete('accountData') },
+    assertCanMove: (id, account) => instanceAccountOwnership.assertCanRemove({ accountId: id, ...(account.credentials as { accessToken?: string; refreshToken?: string } ?? {}) }),
+    onCommitted: (action, ids, data) => {
+      lastSavedData = data
+      if (action === 'move') for (const id of ids) {
+        proxyServer?.getAccountPool().removeAccount(id)
+        suspendedInstancePoolAccounts.delete(id)
+        if (lastSwitchedAccountId === id) lastSwitchedAccountId = null
       }
-
-      // 2) 构建 ProxyAccount（callKiroApi 需要的账号结构）
-      const proxyAccount: ProxyAccount = {
-        id: acc.id || 'diagnose',
-        email: acc.email,
-        accessToken,
-        refreshToken: acc.refreshToken,
-        clientId: acc.clientId,
-        clientSecret: acc.clientSecret,
-        region: acc.region || 'us-east-1',
-        authMethod: acc.authMethod,
-        provider: acc.provider,
-        profileArn: acc.profileArn,
-        machineId: acc.machineId,
-        proxyUrl: acc.proxyUrl,
-        expiresAt: acc.expiresAt
+      if (action === 'purge') for (const id of ids) {
+        try { usageHistory().removeAccount(id) } catch { console.warn('[UsageHistory] Deleted account cleanup deferred') }
       }
-
-      // 3) 构建最小 OpenAI chat 请求 → 转 Kiro payload
-      const payload = openaiToKiro({
-        model,
-        messages: [{ role: 'user', content: message }],
-        stream: false,
-        max_tokens: 64
-      }, proxyAccount.profileArn)
-
-      // 4) 调用（与反代服务器内部完全相同的底层调用）
-      const result = await callKiroApi(proxyAccount, payload, controller.signal)
-      const latencyMs = Date.now() - start
-      const content = (result.content || '').trim()
-      return {
-        success: true,
-        latencyMs,
-        model,
-        content: content.slice(0, 500),
-        usage: {
-          inputTokens: result.usage?.inputTokens || 0,
-          outputTokens: result.usage?.outputTokens || 0,
-          credits: result.usage?.credits || 0
-        }
-      }
-    } catch (err) {
-      const isAbort = controller.signal.aborted
-      const rawMsg = err instanceof Error ? err.message : String(err)
-      return {
-        success: false,
-        latencyMs: Date.now() - start,
-        model,
-        error: isAbort ? `超时 (${timeoutMs}ms)` : rawMsg
-      }
-    } finally {
-      clearTimeout(timer)
+      void createBackup(data).catch(() => console.warn('[AccountTrash] Backup was not completed'))
     }
+  })
+  registerLocalDataIpc({
+    ipc: ipcMain,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined),
+    ready: initStore, trash: trashService, history: usageHistory,
+    saveDialog: options => dialog.showSaveDialog(mainWindow!, options),
+    openDialog: options => dialog.showOpenDialog(mainWindow!, options)
+  })
+  const backupPlan = new BackupPlanService({
+    directory: join(app.getPath('userData'), 'scheduled-backups'),
+    store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) },
+    snapshot: () => Object.fromEntries(['accountData', 'officialApiKeys', 'officialKeyUsageHistory', 'officialKeyRefreshSettings', 'accountUsageHistory', 'refreshTaskHistory', 'refreshThrottle', 'proxyConfig', 'backupPlan', 'kiroDeviceIdBackup', 'kiroDeviceIdLastWrite', 'keyGatewaySettingsBackup', 'keyGatewayUsage']
+      .map(key => [key, store!.get(key)])),
+    encrypt: json => {
+      if (!systemEncryptionAvailable(safeStorage, process.platform)) throw new Error('安全存储不可用')
+      return safeStorage.encryptString(json)
+    }
+  })
+  for (const [channel, action] of Object.entries({
+    'backup-plan:get': () => backupPlan.getState(),
+    'backup-plan:set': (plan: unknown) => backupPlan.configure(plan),
+    'backup-plan:run': () => backupPlan.runNow(),
+    'backup-plan:open': async () => { const { mkdir } = await import('node:fs/promises'); await mkdir(backupPlan.directory, { recursive: true }); const error = await shell.openPath(backupPlan.directory); if (error) throw new Error('无法打开备份目录') }
+  })) ipcMain.handle(channel, async (event, value) => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    await initStore()
+    return action(value)
+  })
+  backupPlan.start()
+  app.on('will-quit', () => backupPlan.stop())
+  const scheduledRestore = new ScheduledBackupRestoreService({
+    read: () => Object.fromEntries(SCHEDULED_RESTORE_KEYS.map(key => [key, store!.get(key)])),
+    write: entries => store!.setMany(entries),
+    assertIdle: () => {
+      instanceAccountOwnership.assertCanRestoreLibrary()
+      if (proxyServer?.isRunning() || keyGatewayService?.needsShutdown() || refreshTasks.list().some(task => ['running', 'waiting', 'stopping'].includes(task.status)) ||
+          ((store?.get('clientAccessBindings') as Array<{ status?: string }> | undefined) ?? []).some(binding => binding.status === 'active')) throw new Error('请先停止运行中的服务或客户端同步')
+    },
+    assertCredentialAvailable: (accountId, credentials) => {
+      assertManagedAccountNotTrashed({ accessToken: typeof credentials.accessToken === 'string' ? credentials.accessToken : undefined,
+        refreshToken: typeof credentials.refreshToken === 'string' ? credentials.refreshToken : undefined })
+      instanceAccountOwnership.assertCanRemove({ accountId, ...credentials })
+    },
+    onCommitted: entries => {
+      if (entries.proactiveRenewalEnabled === false) {
+        proactiveRenewalEnabled = false
+        clearProactiveRenewal('scheduled-backup-restore')
+        officialKeyRefresh.start()
+        applyProxySettings(false, '')
+        void mainWindow?.webContents.session.setProxy({ proxyRules: '' }).catch(() => console.warn('[BackupRestore] Browser proxy reset deferred until restart'))
+      }
+      if (entries.refreshTaskHistory) refreshTasks.reloadFromStore()
+      if (entries.backupPlan) backupPlan.reloadFromStore()
+      if (entries.proxyConfig) proxyServer?.updateConfig(entries.proxyConfig as Partial<ProxyConfig>)
+    }
+  })
+  registerScheduledBackupRestoreIpc({ ipc: ipcMain, service: scheduledRestore, ready: initStore, directory: backupPlan.directory,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined),
+    decrypt: bytes => { if (!systemEncryptionAvailable(safeStorage, process.platform)) throw new Error('系统密钥不可用'); return safeStorage.decryptString(bytes) },
+    openDialog: options => dialog.showOpenDialog(mainWindow!, options) })
+  app.on('will-quit', () => scheduledRestore.dispose())
+  const kiroDeviceIds = createKiroDeviceHost({ home: os.homedir(), platform: process.platform, env: { ...process.env },
+    store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) } })
+  for (const [channel, action] of Object.entries({
+    'kiro-device-ids:inspect': () => kiroDeviceIds.inspect(),
+    'kiro-device-ids:reset': () => kiroDeviceIds.reset(),
+    'kiro-device-ids:restore': () => kiroDeviceIds.restore(),
+    'kiro-device-ids:open': (field: keyof KiroDeviceSnapshot) => {
+      const locations = kiroDeviceIds.locations()
+      if (!Object.hasOwn(locations, field)) throw new Error('未知设备标识位置')
+      const file = locations[field]
+      if (file.startsWith('HKCU:')) throw new Error('此项位于Windows注册表，请复制位置查看')
+      shell.showItemInFolder(file)
+    }
+  })) ipcMain.handle(channel, async (event, field) => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    await initStore()
+    return action(field)
+  })
+  const outboundAudit = new OutboundAuditService({ get: key => store?.get(key), set: (key, value) => store!.set(key, value) })
+  ipcMain.handle('network-exit-info', event => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    return queryNetworkExit((input, init) => fetchWithAppProxy(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init ?? {}))
+  })
+  const stopOutboundAudit = observeNodeOutbound(outboundAudit)
+  const observedSessions = new WeakSet<Electron.Session>()
+  const observeSession = (session: Electron.Session): void => {
+    if (observedSessions.has(session)) return
+    observedSessions.add(session)
+    const started = new Map<number, number>()
+    session.webRequest.onSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, details => {
+      if (started.size >= 10000) started.delete(started.keys().next().value!)
+      started.set(details.id, Date.now())
+    })
+    const finish = (details: { id: number; url: string; method: string }, status: number): void => {
+      const start = started.get(details.id); started.delete(details.id)
+      outboundAudit.record(details.url, details.method, status, start ? Date.now() - start : 0, 'browser')
+    }
+    session.webRequest.onCompleted({ urls: ['http://*/*', 'https://*/*'] }, details => finish(details, details.statusCode))
+    session.webRequest.onErrorOccurred({ urls: ['http://*/*', 'https://*/*'] }, details => finish(details, 0))
+  }
+  observeSession(electronSession.defaultSession)
+  app.on('session-created', observeSession)
+  app.on('will-quit', stopOutboundAudit)
+  accountPortalBrowser = createElectronAccountPortal({
+    runtime: { BrowserWindow, WebContentsView, session: electronSession, ipcMain },
+    toolbarPreloadPath: join(__dirname, '../preload/portalToolbar.js'),
+    getSettings: () => (store?.get('accountPortalSettings') as PortalBrowserSettings | undefined) ?? { locale: app.getLocale() || 'en-US' },
+    saveSettings: settings => { store!.set('accountPortalSettings', settings) },
+    assertAccountExists: async id => {
+      await initStore()
+      const data = store!.get('accountData') as { accounts?: Record<string, unknown> } | undefined
+      if (!data?.accounts || !Object.hasOwn(data.accounts, id)) throw new Error('账户已不存在，请重新选择。')
+    },
+    resolveAccountSession: async id => {
+      await initStore()
+      const data = store!.get('accountData') as { accounts?: Record<string, Record<string, unknown>> } | undefined
+      const account = data?.accounts && Object.hasOwn(data.accounts, id) ? data.accounts[id] : undefined
+      return resolvePortalSessionBootstrap(account as Parameters<typeof resolvePortalSessionBootstrap>[0])
+    },
+    copyText: text => clipboard.writeText(text),
+    isEnglish: () => !app.getLocale().startsWith('zh'),
+    configureSession: async session => {
+      const data = store?.get('accountData') as { proxyEnabled?: boolean; proxyUrl?: string } | undefined
+      if (!data?.proxyEnabled || !data.proxyUrl) { await session.setProxy({ mode: 'system' }); return }
+      const proxy = new URL(data.proxyUrl)
+      if (!['http:', 'https:', 'socks5:', 'socks4:'].includes(proxy.protocol)) throw new Error('内置浏览器代理协议不支持')
+      await session.setProxy({ mode: 'fixed_servers', proxyRules: `${proxy.protocol}//${proxy.host}` })
+      if (!proxy.username && !proxy.password) return
+      const username = decodeURIComponent(proxy.username), password = decodeURIComponent(proxy.password)
+      const port = Number(proxy.port || (proxy.protocol === 'https:' ? 443 : proxy.protocol.startsWith('socks') ? 1080 : 80))
+      const authenticate = (event: Electron.Event, contents: Electron.WebContents | null, _details: Electron.AuthenticationResponseDetails,
+        auth: Electron.AuthInfo, callback: (username?: string, password?: string) => void): void => {
+        if (contents?.session !== session || !auth.isProxy || auth.host.toLowerCase() !== proxy.hostname.toLowerCase() || auth.port !== port) return
+        event.preventDefault(); callback(username, password)
+      }
+      app.on('login', authenticate)
+      return () => { app.removeListener('login', authenticate) }
+    }
+  })
+  for (const [channel, action] of Object.entries({
+    'account-portal:open-account': (id: string) => accountPortalBrowser!.openAccount(id),
+    'account-portal:open-url': (url: string) => accountPortalBrowser!.openUrl(url),
+    'account-portal:get-settings': () => accountPortalBrowser!.getSettings(),
+    'account-portal:update-settings': (value: PortalBrowserSettings) => accountPortalBrowser!.updateSettings(value),
+    'account-portal:capabilities': () => accountPortalBrowser!.capabilities()
+  })) ipcMain.handle(channel, async (event, value) => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    await initStore()
+    return (action as (arg: unknown) => unknown)(value)
+  })
+  for (const [channel, action] of Object.entries({
+    'outbound-audit:get': (query?: OutboundQuery) => outboundAudit.query(query),
+    'outbound-audit:clear': () => outboundAudit.clear(),
+    'outbound-audit:export': async (query?: OutboundQuery) => {
+      const result = outboundAudit.query(query)
+      const bytes = createXlsxBytes('出站域名', [['时间(UTC)', '主机', '方法', '来源', '状态', '耗时(ms)'],
+        ...result.entries.map(entry => [new Date(entry.timestamp).toISOString(), entry.hostname, entry.method, entry.source, entry.status, entry.durationMs])])
+      const file = await dialog.showSaveDialog(mainWindow!, { defaultPath: 'outbound-domains.xlsx', filters: [{ name: 'Excel', extensions: ['xlsx'] }] })
+      if (file.canceled || !file.filePath) return false
+      await writeFile(file.filePath, bytes)
+      return true
+    }
+  })) ipcMain.handle(channel, (event, query) => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    return action(query)
   })
 
   // IPC: 加载账号数据
   ipcMain.handle('load-accounts', async () => {
     try {
       await initStore()
-      return store!.get('accountData', null)
+      const data = store!.get('accountData', null) as Record<string, unknown> | null
+      if (!data) return null
+      const { accountTrash: _trash, accountTrashTombstones: _tombstones, ...visible } = data
+      return visible
     } catch (error) {
       console.error('Failed to load accounts:', error)
       return null
@@ -3091,6 +3407,9 @@ app.whenReady().then(async () => {
   ipcMain.handle('save-accounts', async (event, data, updateRequestId?: string, deleteAccountIds?: string[]) => {
     try {
       await initStore()
+      requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+      const previousData = store!.get('accountData') as { accounts?: Record<string, any> } | undefined
+      data = reconcileAccountTrashSnapshot(data, previousData)
       if (deleteAccountIds !== undefined) {
         if (updateRequestId !== undefined) throw new InstanceOwnershipError('invalid-ownership-state')
         data = mergeInstanceOwnedAccountsForDeletion(data, store!.get('accountData'), store!.get('kiroInstances'), deleteAccountIds)
@@ -3099,6 +3418,16 @@ app.whenReady().then(async () => {
         data = merge(data, store!.get('accountData'), store!.get('kiroInstances'))
       }
       store!.set('accountData', data)
+      // Only a newly accepted usage observation is history; importing old metadata or editing a label is not.
+      for (const [id, account] of Object.entries((data as { accounts?: Record<string, any> }).accounts ?? {})) {
+        const previous = previousData?.accounts?.[id]
+        const observedAt = account.usage?.lastUpdated
+        if (previous && account.status === 'active' && !account.lastCheckInconclusive && typeof observedAt === 'number' &&
+            observedAt > (previous.usage?.lastUpdated ?? 0) && observedAt >= Date.now() - 300000 && observedAt <= Date.now() + 300000) {
+          try { usageHistory().recordSuccessfulUsage(id, account.usage, observedAt) }
+          catch { console.warn('[UsageHistory] Observation could not be saved') }
+        }
+      }
       
       // 保存最后的数据（用于崩溃恢复）
       lastSavedData = data
@@ -3108,6 +3437,7 @@ app.whenReady().then(async () => {
       for (const accountId of deleteAccountIds ?? []) {
         proxyServer?.getAccountPool().removeAccount(accountId)
         suspendedInstancePoolAccounts.delete(accountId)
+        try { usageHistory().removeAccount(accountId) } catch { console.warn('[UsageHistory] Deleted account cleanup deferred') }
       }
       
       // 每次保存时也创建备份
@@ -3707,11 +4037,38 @@ app.whenReady().then(async () => {
     }
   })
 
+  const refreshTasks = new RefreshTaskService({
+    get: (key, fallback) => store?.get(key, fallback),
+    set: (key, value) => { if (!store) throw new Error('Store unavailable'); store.set(key, value) }
+  }, { onChange: task => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('refresh-task-changed', task) } })
+  registerRefreshTaskIpc({
+    ipc: ipcMain,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined),
+    ready: initStore, service: refreshTasks,
+    saveDialog: options => dialog.showSaveDialog(mainWindow!, options)
+  })
+  app.on('will-quit', () => { refreshTasks.flush() })
+  const officialKeyRefresh = new OfficialKeyRefreshController({ keys: officialKeysService!, tasks: refreshTasks,
+    store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) } })
+  officialKeyRefresh.start()
+  registerOfficialKeyRefreshIpc({ ipc: ipcMain, ready: initStore, controller: officialKeyRefresh,
+    trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
+  app.on('will-quit', () => officialKeyRefresh.dispose())
+
   // IPC: 后台批量刷新账号（在主进程执行，不阻塞 UI）
-  const backgroundBatchRefresh = async (accounts: BackgroundRefreshAccount[], concurrency: number = 10, syncInfo: boolean = true): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
+  const backgroundBatchRefresh = async (accounts: BackgroundRefreshAccount[], concurrency: number = 10, syncInfo: boolean = true, trigger: RefreshTaskTrigger = 'manual'): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number; skipped?: boolean; cancelled?: boolean; taskId?: string }> => {
+    if (!store) await initStore()
+    const task = refreshTasks.begin({ kind: 'token-refresh', trigger, accountIds: accounts.map(account => account.id) })
+    if (!task) return { success: true, skipped: true, completed: 0, successCount: 0, failedCount: 0 }
+    try {
+    concurrency = Number.isFinite(concurrency) ? Math.max(1, Math.min(500, Math.floor(concurrency))) : 10
+    accounts = [...new Map(accounts.map(account => [account.id, account])).values()]
     console.log(`[BackgroundRefresh] Starting batch refresh for ${accounts.length} accounts, concurrency: ${concurrency}, syncInfo: ${syncInfo}`)
     
-    accounts = accounts.filter(account => !instanceAccountOwnership.isBound({ accountId: account.id, ...account.credentials }))
+    accounts = accounts.filter(account => {
+      if (!instanceAccountOwnership.isBound({ accountId: account.id, ...account.credentials })) return true
+      task.skipAccount(account.id, 'instance-owned'); return false
+    })
 
     // SecureStore.get clones the whole account collection. Snapshot routing once
     // per invocation and retain only selected URLs while network calls are pending.
@@ -3742,24 +4099,30 @@ app.whenReady().then(async () => {
 
     // 串行处理每批，避免并发过高
     for (let i = 0; i < accounts.length; i += concurrency) {
+      if (task.cancelled) break
       const batch = accounts.slice(i, i + concurrency)
       
       await Promise.allSettled(
         batch.map(async (account) => {
-          const expectedRefreshToken = account.credentials.refreshToken || ''
-          const expectedAccessToken = account.credentials.accessToken || ''
+          if (!await task.beforeAccount(account.id)) return
+          const expectedRefreshToken = account.credentials?.refreshToken || ''
+          const expectedAccessToken = account.credentials?.accessToken || ''
           // 去重：渲染进程定时器与主进程调度器可能同时触发刷新，
           // 对同一账号并发刷新会让其中一个用到被 rotate 作废的旧 refreshToken。
           // 已在途则跳过本次（不计入成败，等在途那次的结果回流即可）。
           if (account.id && poolRefreshInFlightIds.has(account.id)) {
+            task.skipAccount(account.id, 'account-busy')
             return
           }
           if (account.id) poolRefreshInFlightIds.add(account.id)
           let releaseOwnership: (() => void) | undefined
           try {
+            assertManagedAccountNotTrashed({ accountId: account.id, ...account.credentials })
             releaseOwnership = instanceAccountOwnership.beginOperation({ accountId: account.id, ...account.credentials })
             const { refreshToken, clientId, clientSecret, region, authMethod, accessToken, provider } = account.credentials
             const needsTokenRefresh = account.needsTokenRefresh !== false // 默认为 true（兼容旧版本）
+            if (!needsTokenRefresh) task.recordStep(account.id, 'token', 'skipped', 'not-requested')
+            if (!syncInfo) task.recordStep(account.id, 'usage', 'skipped', 'not-requested')
 
             const boundProxyUrl = accountProxyUrls.get(account.id)
 
@@ -3779,6 +4142,7 @@ app.whenReady().then(async () => {
             // 只有需要刷新 Token 时才刷新
             if (needsTokenRefresh) {
               if (!refreshToken) {
+                task.recordStep(account.id, 'token', 'failed', 'missing-credential')
                 failed++
                 completed++
                 recordFailure('input', authMethod)
@@ -3798,6 +4162,7 @@ app.whenReady().then(async () => {
               )
 
               if (!refreshResult.success) {
+                task.recordStep(account.id, 'token', 'failed', 'refresh-failed')
                 failed++
                 completed++
                 recordFailure('refresh', authMethod, refreshResult)
@@ -3814,6 +4179,7 @@ app.whenReady().then(async () => {
               }
 
               newAccessToken = refreshResult.accessToken || accessToken
+              task.recordStep(account.id, 'token', 'success')
               newRefreshToken = refreshResult.refreshToken || refreshToken
               newExpiresIn = refreshResult.expiresIn
               refreshedSocialProfileArn = authMethod === 'social' ? refreshResult.profileArn : undefined
@@ -3860,6 +4226,7 @@ app.whenReady().then(async () => {
 
             // 获取账号信息
             if (!newAccessToken) {
+              task.recordStep(account.id, 'usage', 'failed', 'missing-credential')
               failed++
               completed++
               recordFailure('input', authMethod)
@@ -4007,6 +4374,7 @@ app.whenReady().then(async () => {
               }
             }
 
+            if (syncInfo) task.recordStep(account.id, 'usage', parsedUsage && !probeFailure ? 'success' : 'failed', parsedUsage && !probeFailure ? undefined : 'usage-failed')
             if (probeFailure) {
               failed++
               recordFailure('probe', authMethod)
@@ -4038,6 +4406,7 @@ app.whenReady().then(async () => {
             failed++
             completed++
             recordFailure('operation', account.credentials.authMethod)
+            task.recordStep(account.id, 'usage', 'failed', 'unexpected-error')
             mainWindow?.webContents.send('background-refresh-result', {
               id: account.id,
               expectedRefreshToken,
@@ -4049,6 +4418,7 @@ app.whenReady().then(async () => {
           } finally {
             releaseOwnership?.()
             if (account.id) poolRefreshInFlightIds.delete(account.id)
+            task.finishAccount(account.id)
           }
         })
       )
@@ -4073,16 +4443,20 @@ app.whenReady().then(async () => {
       ))
     }
     console.log(`[BackgroundRefresh] Completed: ${success} success, ${failed} failed`)
-    return { success: true, completed, successCount: success, failedCount: failed }
+    return { success: true, completed, successCount: success, failedCount: failed, cancelled: task.cancelled, taskId: task.id }
+    } finally { task.finish() }
   }
   // 暴露给主进程调度器复用（startMainPoolTokenRefresh）
   backgroundBatchRefreshImpl = backgroundBatchRefresh
-  ipcMain.handle('background-batch-refresh', (_event, accounts: BackgroundRefreshAccount[], concurrency: number = 10, syncInfo: boolean = true) => backgroundBatchRefresh(accounts, concurrency, syncInfo))
+  ipcMain.handle('background-batch-refresh', (event, accounts: BackgroundRefreshAccount[], concurrency: number = 10, syncInfo: boolean = true, trigger: RefreshTaskTrigger = 'manual') => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    return backgroundBatchRefresh(accounts, concurrency, syncInfo, trigger)
+  })
   // 启动主进程池 token 刷新调度器（不依赖窗口可见/存活，挂托盘也照常刷新）
   startMainPoolTokenRefresh()
 
   // IPC: 后台批量检查账号状态（不刷新 Token，只检查状态）
-  ipcMain.handle('background-batch-check', async (_event, accounts: Array<{
+  ipcMain.handle('background-batch-check', async (event, accounts: Array<{
     id: string
     email: string
     profileArn?: string
@@ -4098,10 +4472,20 @@ app.whenReady().then(async () => {
       provider?: string
     }
     idp?: string
-  }>, concurrency: number = 10) => {
+  }>, concurrency: number = 10, trigger: RefreshTaskTrigger = 'manual') => {
+    requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+    if (!store) await initStore()
+    const task = refreshTasks.begin({ kind: 'account-check', trigger, accountIds: accounts.map(account => account.id) })
+    if (!task) return { success: true, skipped: true, completed: 0, successCount: 0, failedCount: 0 }
+    try {
+    concurrency = Number.isFinite(concurrency) ? Math.max(1, Math.min(500, Math.floor(concurrency))) : 10
+    accounts = [...new Map(accounts.map(account => [account.id, account])).values()]
     console.log(`[BackgroundCheck] Starting batch check for ${accounts.length} accounts, concurrency: ${concurrency}`)
     
-    accounts = accounts.filter(account => !instanceAccountOwnership.isBound({ accountId: account.id, ...account.credentials }))
+    accounts = accounts.filter(account => {
+      if (!instanceAccountOwnership.isBound({ accountId: account.id, ...account.credentials })) return true
+      task.skipAccount(account.id, 'instance-owned'); return false
+    })
 
     let completed = 0
     let success = 0
@@ -4109,16 +4493,22 @@ app.whenReady().then(async () => {
 
     // 串行处理每批
     for (let i = 0; i < accounts.length; i += concurrency) {
+      if (task.cancelled) break
       const batch = accounts.slice(i, i + concurrency)
       
       await Promise.allSettled(
         batch.map(async (account) => {
-          const expectedRefreshToken = account.credentials.refreshToken || ''
-          const expectedAccessToken = account.credentials.accessToken || ''
+          if (!await task.beforeAccount(account.id)) return
+          const expectedRefreshToken = account.credentials?.refreshToken || ''
+          const expectedAccessToken = account.credentials?.accessToken || ''
+          let releaseCheck: (() => void) | undefined
           try {
+            assertManagedAccountNotTrashed({ accountId: account.id, ...account.credentials })
+            releaseCheck = instanceAccountOwnership.beginOperation({ accountId: account.id, ...account.credentials })
             const { accessToken, authMethod, provider } = account.credentials
             
             if (!accessToken) {
+              task.recordStep(account.id, 'usage', 'failed', 'missing-credential')
               failed++
               completed++
               mainWindow?.webContents.send('background-check-result', {
@@ -4315,6 +4705,7 @@ app.whenReady().then(async () => {
               if (userFailure.status === 'error' || !failure) failure = userFailure
             }
 
+            task.recordStep(account.id, 'usage', usageData && !failure ? 'success' : 'failed', usageData && !failure ? undefined : 'usage-failed')
             if (failure) failed++
             else success++
             completed++
@@ -4346,7 +4737,8 @@ app.whenReady().then(async () => {
               preserveStatus: true,
               error: '本次检测未完成'
             })
-          }
+            task.recordStep(account.id, 'usage', 'failed', 'unexpected-error')
+          } finally { releaseCheck?.(); task.finishAccount(account.id) }
         })
       )
 
@@ -4365,7 +4757,8 @@ app.whenReady().then(async () => {
     }
 
     console.log(`[BackgroundCheck] Completed: ${success} success, ${failed} failed`)
-    return { success: true, completed, successCount: success, failedCount: failed }
+    return { success: true, completed, successCount: success, failedCount: failed, cancelled: task.cancelled, taskId: task.id }
+    } finally { task.finish() }
   })
 
   // IPC: 导出到文件
@@ -5920,6 +6313,8 @@ app.whenReady().then(async () => {
   // IPC: 添加账号到反代池
   ipcMain.handle('proxy-add-account', (_event, account: ProxyAccount) => {
     try {
+      if (account.authMethod === 'api_key') throw new Error('官方 Key 只能从官方 Key 管理库接入')
+      assertManagedAccountNotTrashed({ accountId: account.id, ...account })
       instanceAccountOwnership.assertAvailable({ accountId: account.id, ...account })
       const server = initProxyServer()
       server.getAccountPool().addAccount(account)
@@ -5945,8 +6340,10 @@ app.whenReady().then(async () => {
   // IPC: 同步账号到反代池（批量更新）
   ipcMain.handle('proxy-sync-accounts', (_event, accounts: ProxyAccount[]) => {
     try {
+      if (accounts.some(account => account.authMethod === 'api_key')) throw new Error('官方 Key 只能从官方 Key 管理库接入')
       const server = initProxyServer()
       const pool = server.getAccountPool()
+      for (const account of accounts) assertManagedAccountNotTrashed({ accountId: account.id, ...account })
       pool.clear()
       for (const account of accounts) {
         if (instanceAccountOwnership.isBound({ accountId: account.id, ...account })) continue
@@ -5966,7 +6363,8 @@ app.whenReady().then(async () => {
     }
     const pool = proxyServer.getAccountPool()
     return {
-      accounts: pool.getAllAccounts(),
+      accounts: pool.getAllAccounts().map(account => account.authMethod === 'api_key'
+        ? { ...account, accessToken: '', refreshToken: undefined, clientId: undefined, clientSecret: undefined } : account),
       availableCount: pool.availableCount
     }
   })
@@ -5994,10 +6392,12 @@ app.whenReady().then(async () => {
   })
 
   ipcMain.handle('proxy-configure-clients', async (_event, input: { clients: ProxyClientTarget[]; modelId: string; modelName?: string; models?: ProxyClientModel[] }) => {
+    requireTrustedMainWindow(_event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
     try {
       const server = initProxyServer()
       const config = server.getConfig()
-      const apiKey = (config.apiKey || config.apiKeys?.find(key => key.enabled)?.key || '').trim()
+      const access = clientConfigurationAccess(config)
+      const apiKey = access.key
       if (!apiKey) {
         return {
           success: false,
@@ -6007,6 +6407,10 @@ app.whenReady().then(async () => {
           error: '请先在反代配置中设置或启用 API Key'
         }
       }
+      const catalog = await server.getAvailableModels(undefined, access.id)
+      const models = clientModelsFromCatalog(catalog.models)
+      const selected = models.find(model => model.id === input.modelId)
+      if (!selected) throw new Error('当前上游不包含所选模型，请重新加载模型目录。')
       return await configureProxyClients({
         clients: input.clients,
         host: config.host,
@@ -6014,8 +6418,8 @@ app.whenReady().then(async () => {
         tlsEnabled: config.tls?.enabled,
         apiKey,
         modelId: input.modelId,
-        modelName: input.modelName,
-        models: input.models
+        modelName: selected.name,
+        models
       })
     } catch (error) {
       return {
@@ -6113,10 +6517,12 @@ app.whenReady().then(async () => {
   // IPC: 在系统默认浏览器无痕模式中打开订阅链接
   ipcMain.handle('open-subscription-window', async (_event, url: string) => {
     try {
-      openBrowserInPrivateMode(url)
+      requireTrustedMainWindow(_event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined)
+      if (!accountPortalBrowser) throw new Error('内置浏览器尚未就绪')
+      await accountPortalBrowser.openUrl(url)
       return { success: true }
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'Failed to open URL' }
+    } catch {
+      return { success: false, error: '内置浏览器打开失败，请检查网址和浏览器设置。' }
     }
   })
 
@@ -6817,7 +7223,33 @@ app.on('before-quit', (event) => {
     event.preventDefault()
     return
   }
+  if (!managedShutdownGate.prepared || keyGatewayService?.needsShutdown()) {
+    event.preventDefault()
+    if (gatewayQuitPending) return
+    gatewayQuitPending = true
+    void managedShutdownGate.prepare('quit', async () => {
+      if (keyGatewayService?.needsShutdown()) await keyGatewayService.stop()
+    }).then(() => {
+      gatewayQuitPending = false
+      app.quit()
+    }).catch(error => {
+      gatewayQuitPending = false; isQuitting = false
+      if (error instanceof ManagedShutdownBusy) return
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show()
+      if (error instanceof ManagedShutdownCancelled) return
+      void dialog.showMessageBox({ type: 'error', title: '网关配置尚未恢复',
+        message: '退出已取消，请先在官方Key网关中停止并恢复Kiro端点。', detail: '检测到外部配置变化或恢复失败，原配置已保留；解决冲突后再退出。' })
+    })
+    return
+  }
   updateQuitRequested = false
+  try { managedShutdownGate.commit() }
+  catch {
+    event.preventDefault(); managedShutdownGate.resume(); isQuitting = false
+    return
+  }
+  isQuitting = true
+  void accountPortalBrowser?.dispose().catch(() => {})
   appUpdateController?.dispose()
   if (updateInstallSave) {
     clearTimeout(updateInstallSave.timer)
@@ -6831,7 +7263,8 @@ app.on('will-quit', async (event) => {
   // 防止重复处理
   if (clientProjectionTimer) clearInterval(clientProjectionTimer)
   clientAccessProjection?.close()
-  if (isQuitting) return
+  if (exitFlushStarted) return
+  exitFlushStarted = true
   
   // 停止主进程池 token 刷新调度器
   stopMainPoolTokenRefresh()

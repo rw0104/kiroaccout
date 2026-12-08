@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import crypto from 'node:crypto'
 import vm from 'node:vm'
+import { KiroRuntimeError } from '../../src/main/proxy/kiroRuntime.ts'
 import { requestControlPlane } from '../../src/main/kiroControlPlane.ts'
 import { extractThinkingSchema, filterAvailableModels, modelUnavailableReason, toAccountModel, ModelRequestError } from '../../src/shared/modelCatalog.ts'
 
@@ -112,10 +113,10 @@ test('only explicitly unavailable, retired, or wrong-origin records are filtered
 function serverHarness(fetcher) {
   const tree = sourceTree('main/proxy/proxyServer.ts')
   const declaration = tree.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'ProxyServer')
-  const names = ['clearModelCache', 'cleanupModelCache', 'modelCacheKey', 'loadModelCatalog', 'getThinkingConfig', 'getAvailableModels', 'handleModels', 'handleApiError']
+  const names = ['clearModelCache', 'cleanupModelCache', 'modelCacheKey', 'loadModelCatalog', 'getThinkingConfig', 'getAvailableModels', 'handleModels', 'handleApiError', 'recordPartialRuntimeUsage', 'partialUsageRecorded']
   const members = declaration.members.filter(node => names.includes(node.name?.getText(tree))).map(node => node.getText(tree)).join('\n')
   const functions = tree.statements.filter(node => ts.isFunctionDeclaration(node)).map(node => node.getText(tree)).join('\n')
-  const context = vm.createContext({ crypto, Buffer, upstreamHttpStatus, isCredentialRejection, extractThinkingSchema, filterAvailableModels, modelUnavailableReason, toAccountModel, ModelRequestError,
+  const context = vm.createContext({ crypto, Buffer, upstreamHttpStatus, isCredentialRejection, extractThinkingSchema, filterAvailableModels, modelUnavailableReason, toAccountModel, ModelRequestError, KiroRuntimeError,
     mapModelId: id => id, fetchKiroModels: fetcher, setModelContextWindow() {}, classifyError: () => 'other', console, Map, Set, Error })
   execute(`${functions}\nclass Subject { ${members} }; globalThis.Subject=Subject`, context)
   const server = new context.Subject()

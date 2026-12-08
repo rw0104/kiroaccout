@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import * as ownership from '../../src/main/kiroInstanceOwnership.ts'
+import { localDataFixture } from './helpers/localDataFixture.mjs'
 
 const ts = createRequire(import.meta.url)('typescript')
 const source = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8')
@@ -16,7 +17,8 @@ function visit(node) {
 visit(tree)
 assert.ok(saveHandler)
 const compiled = ts.transpileModule(`
-  const { store, initStore, createBackup, proxyServer, suspendedInstancePoolAccounts, mergeInstanceOwnedAccounts, mergeInstanceOwnedAccountsForUpdate, mergeInstanceOwnedAccountsForDeletion, InstanceOwnershipError, console } = deps;
+  const { store, initStore, createBackup, proxyServer, suspendedInstancePoolAccounts, mergeInstanceOwnedAccounts, mergeInstanceOwnedAccountsForUpdate, mergeInstanceOwnedAccountsForDeletion, InstanceOwnershipError, console,
+    requireTrustedMainWindow, mainWindow, join, __dirname, is, process, reconcileAccountTrashSnapshot, usageHistory } = deps;
   let updateInstallSave = deps.pending, lastSavedData = null;
   return { save: ${saveHandler}, lastSaved: () => lastSavedData };
 `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
@@ -28,7 +30,8 @@ function fixture({ records = [], diskFailure = false, pending = null } = {}) {
   let stored = current, writes = 0
   const removed = []
   const suspended = new Map([['first', { id: 'first' }]])
-  const h = instantiate({ ...ownership, pending, initStore: async () => {}, createBackup: async () => {},
+  const local = localDataFixture()
+  const h = instantiate({ ...local, ...ownership, pending, initStore: async () => {}, createBackup: async () => {},
     store: { get: key => key === 'kiroInstances' ? records : stored, set: (_key, data) => {
       if (diskFailure) throw new Error('SYNTHETIC_DISK_FAILURE')
       writes++; stored = data
@@ -37,7 +40,7 @@ function fixture({ records = [], diskFailure = false, pending = null } = {}) {
   })
   const without = (...ids) => ({ accounts: Object.fromEntries(Object.entries(current.accounts).filter(([id]) => !ids.includes(id))) })
   return { ...h, current, without, records, removed, suspended, get writes() { return writes }, get stored() { return stored },
-    save: (data, ids, requestId) => h.save({ sender: { id: 17 } }, data, requestId, ids) }
+    save: (data, ids, requestId) => h.save(local.event(), data, requestId, ids) }
 }
 
 test('explicitly deleting an unbound recovery account succeeds without reauthorization and releases its local credential guard', async () => {

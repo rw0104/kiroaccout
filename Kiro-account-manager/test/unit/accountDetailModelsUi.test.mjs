@@ -48,9 +48,10 @@ function harness() {
       if (name === 'react') return hooks
       if (name === 'react-dom') return { createPortal: child => child }
       if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) }
-      if (name === '@/store/accounts') return { useAccountsStore: () => ({ maskEmail: value => value, maskNickname: value => value, privacyMode: false }) }
+      if (name === '@/store/accounts') return { useAccountsStore: () => ({ maskEmail: value => value, maskNickname: value => value, maskPrivateValue: (_field, value) => value || '', privacyMode: false }) }
       if (name === '@/hooks/useTranslation') return { useTranslation: () => ({ t: key => key === 'common.unknown' ? 'Unknown' : key }) }
       if (name.includes('shared/accountSearch')) return require('../../src/shared/accountSearch.ts')
+      if (name.includes('shared/accountPrivacy')) return require('../../src/shared/accountPrivacy.ts')
       if (name === '@/lib/utils') return { cn: () => '' }
       if (name === './_helpers') return { getSubscriptionColor: () => '' }
       return {}

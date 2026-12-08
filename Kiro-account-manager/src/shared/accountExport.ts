@@ -3,6 +3,8 @@
 import { normalizeCredentialRecord } from './accountImport'
 import type { NormalizedCredential } from './accountImport'
 import type { GroupLike, TagLike } from './backupRestore'
+import { normalizeExportFields, encodeDelimited, protectCsvCell, type AccountExportField } from './accountTextTransfer'
+import { createZipBytes } from './zipExport'
 
 export type AccountExportFormat = 'json' | 'oidc' | 'txt' | 'csv' | 'kami' | 'clipboard'
 export type AccountExportScope = 'all' | 'selected'
@@ -26,6 +28,10 @@ export interface ExportAccountLike {
   }
   groupId?: string
   tags?: string[]
+  subscription?: { title?: string; type?: string }
+  usage?: { current?: number; limit?: number }
+  status?: string
+  notes?: string
 }
 
 export interface AccountExportInput {
@@ -39,6 +45,7 @@ export interface AccountExportInput {
   includeCredentials?: boolean
   appVersion: string
   now?: number
+  fields?: readonly AccountExportField[]
 }
 
 export type AccountExportResult =
@@ -201,7 +208,27 @@ export function createAccountExport(input: AccountExportInput): AccountExportRes
 
     let content: string
     let extension: 'json' | 'txt' | 'csv' = 'txt'
-    switch (input.format) {
+    if (input.fields && ['csv', 'txt', 'kami', 'clipboard'].includes(input.format)) {
+      const fields = normalizeExportFields(input.fields, includeCredentials)
+      if (!fields.length) return fail('empty_fields', '请至少选择一个导出字段', accounts.length)
+      const rows = normalized.map((credential, index) => {
+        const original = accounts[index]
+        const values: Record<AccountExportField, unknown> = {
+          email: credential.email, nickname: credential.nickname, provider: credential.provider,
+          password: credential.password, refreshToken: credential.refreshToken,
+          clientId: credential.clientId, clientSecret: credential.clientSecret,
+          accessToken: original.credentials.accessToken, authMethod: credential.authMethod, region: credential.region,
+          subscription: original.subscription?.title || original.subscription?.type,
+          totalCredits: original.usage?.limit, usedCredits: original.usage?.current,
+          remainingCredits: Math.max(0, (original.usage?.limit ?? 0) - (original.usage?.current ?? 0)), status: original.status, notes: original.notes
+        }
+        return fields.map(field => String(values[field] ?? ''))
+      })
+      const delimiter = input.format === 'kami' ? '----' : ','
+      content = input.format === 'csv' ? '\ufeff' + encodeDelimited([fields, ...rows].map(row => row.map(protectCsvCell)), delimiter)
+        : '# kiro-account-fields-v1 ' + JSON.stringify({ fields, delimiter }) + '\n' + encodeDelimited(rows, delimiter)
+      extension = input.format === 'csv' ? 'csv' : 'txt'
+    } else switch (input.format) {
       case 'json': {
         const groupIds = new Set(accounts.map((account) => account.groupId).filter(Boolean))
         const tagIds = new Set(accounts.flatMap((account) => account.tags ?? []))
@@ -314,7 +341,7 @@ export function createAccountExport(input: AccountExportInput): AccountExportRes
         content =
           '\ufeff' +
           [headers, ...rows]
-            .map((row) => row.map((cell) => `"${cell.replace(/"/g, '""')}"`).join(','))
+            .map((row) => row.map((cell) => `"${protectCsvCell(cell).replace(/"/g, '""')}"`).join(','))
             .join('\n')
         extension = 'csv'
         break
@@ -357,4 +384,23 @@ export function createAccountExport(input: AccountExportInput): AccountExportRes
     // JSON or extension values may be invalid. Never return exception text or partial exports.
     return fail('serialization_failed', '账户数据无法序列化，未导出任何内容', ids.length)
   }
+}
+
+export function createAccountExportArchive(input: AccountExportInput, split: boolean):
+  { ok: true; bytes: Uint8Array; filename: string; count: number } | { ok: false; message: string } {
+  const whole = createAccountExport(input)
+  if (!whole.ok) return { ok: false, message: whole.message }
+  const entries = [{ name: split ? `all.${whole.extension}` : whole.filename, data: whole.content }]
+  if (split) {
+    const chosen = input.scope === 'selected' ? new Set(input.selectedIds) : null
+    const accounts = input.accounts.filter(account => !chosen || chosen.has(account.id))
+    for (let index = 0; index < accounts.length; index++) {
+      const single = createAccountExport({ ...input, scope: 'selected', selectedIds: [accounts[index].id] })
+      if (!single.ok) return { ok: false, message: single.message }
+      // A numeric directory preserves the exact standalone filename and prevents duplicate emails colliding.
+      entries.push({ name: `${String(index + 1).padStart(5, '0')}/${single.filename}`, data: single.content })
+    }
+  }
+  try { return { ok: true, bytes: createZipBytes(entries), filename: whole.filename.replace(/\.[^.]+$/, split ? '-split.zip' : '.zip'), count: whole.count } }
+  catch (error) { return { ok: false, message: error instanceof Error ? error.message : '无法生成压缩包' } }
 }

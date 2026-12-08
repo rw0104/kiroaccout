@@ -433,9 +433,11 @@ test('store import of an unknown local account retains the registration deadline
     saveToStorage() {},
     getActiveAccount() {}
   }
+  const listControls = require('../../src/shared/accountListControls.ts')
   const context = vm.createContext({
     Date: Clock,
     normalizeAccountSubscription,
+    ...listControls,
     console: { log() {}, error() {} },
     window: {
       api: {
@@ -479,9 +481,11 @@ async function savedAndReloaded(row) {
     node => ts.isPropertyAssignment(node) && node.name?.getText(ast) === name))
   let saved
   const state = { accounts: new Map(), groups: new Map(), tags: new Map(), proxyPool: new Map() }
+  const listControls = require('../../src/shared/accountListControls.ts')
   const context = vm.createContext({
     Date: Clock,
     normalizeAccountSubscription,
+    ...listControls,
     uuidv4: () => 'synthetic-account',
     generateRandomMachineId: () => 'synthetic-machine',
     DEFAULT_PROXY_POOL_CONFIG: {},

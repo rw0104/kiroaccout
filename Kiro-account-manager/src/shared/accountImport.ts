@@ -48,6 +48,7 @@ export interface NormalizedCredential {
   password?: string
   userId?: string
   nickname?: string
+  notes?: string
   sourceAccountNames?: string[]
 }
 
@@ -164,6 +165,7 @@ type StringField =
   | 'password'
   | 'userId'
   | 'nickname'
+  | 'notes'
   | 'idp'
 
 /**
@@ -188,6 +190,7 @@ const STRING_FIELD_ALIASES: Record<StringField, string[]> = {
   password: ['password'],
   userId: ['userId', 'user_id', 'UserId', 'user-id'],
   nickname: ['nickname', 'displayName', 'display_name'],
+  notes: ['notes', 'note', 'remark'],
   // Kiro 1.4.x and older exports called this external_idp.  It is an identity
   // hint, not a credential container and is only used when provider is absent.
   idp: ['idp', 'IdP', 'external_idp', 'externalIdp', 'external-idp', 'identityProvider']
@@ -441,6 +444,7 @@ export function normalizeCredentialRecord(
   if (values.password && values.password !== 'no_password') credential.password = values.password
   if (values.userId) credential.userId = values.userId
   if (values.nickname) credential.nickname = values.nickname
+  if (values.notes) credential.notes = values.notes.slice(0, 2000)
   const sourceAccountNames = mergeSourceAccountNames(raw.sourceAccountNames)
   if (sourceAccountNames.length) credential.sourceAccountNames = sourceAccountNames
 

@@ -204,6 +204,11 @@ export class InstanceAccountOwnership {
   private readonly aliases = new Map<string, Set<string>>()
   private readonly operations = new Map<symbol, AccountOperation>()
   constructor(sources: InstanceOwnershipSources) { this.sources = sources }
+  /** A whole-library recovery must not race any persistent owner or admitted operation. */
+  assertCanRestoreLibrary(): void {
+    if (this.operations.size) throw new InstanceOwnershipError('account-operation-in-flight')
+    if (this.snapshot().bindings.length) owned()
+  }
 
   private snapshot(): BoundSnapshot {
     try {
@@ -251,8 +256,34 @@ export class InstanceAccountOwnership {
   beginOperation(input: InstanceOwnershipInput): () => void {
     this.assertAvailable(input)
     const operation = Symbol('account-operation')
-    this.operations.set(operation, { accountId: input.accountId, hashes: new Set(inputHashes(input)) })
+    const hashes = new Set(inputHashes(input))
+    let accountId = input.accountId
+    if (!accountId && hashes.size) {
+      // Credential-only checks/imports may publish a rotated generation before
+      // releasing their lease. Remember the identity while the old pair matches.
+      const matches = [...accountMap(this.sources.accounts() ?? {})]
+        .filter(([id, account]) => accountHashes(account, id).some(hash => hashes.has(hash)))
+      if (matches.length === 1) accountId = matches[0][0]
+    }
+    this.operations.set(operation, { accountId, hashes })
     return () => { this.operations.delete(operation) }
+  }
+
+  /** Removing metadata is allowed for an unbound recovery account, never for an
+   * active instance or a credential generation with an outstanding operation. */
+  assertCanRemove(input: InstanceOwnershipInput & { accountId: string }): void {
+    if (!ID.test(input.accountId)) return invalid()
+    if (this.isBound(input)) owned()
+    const accounts = accountMap(this.sources.accounts() ?? {})
+    const candidateHashes = new Set([
+      ...inputHashes(input), ...accountHashes(accounts.get(input.accountId), input.accountId),
+      ...(this.aliases.get(input.accountId) ?? [])
+    ])
+    for (const operation of this.operations.values()) {
+      if (operation.accountId === input.accountId || [...candidateHashes].some(hash => operation.hashes.has(hash))) {
+        throw new InstanceOwnershipError('account-operation-in-flight')
+      }
+    }
   }
 
   /** Call before adding a binding; the caller must serialize the check with its config write. */

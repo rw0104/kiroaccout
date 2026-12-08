@@ -25,6 +25,7 @@ import {
   Search
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { KiroDeviceIdsCard } from '../KiroDeviceIdsCard'
 
 export function MachineIdPage() {
   const {
@@ -215,6 +216,7 @@ export function MachineIdPage() {
 
   return (
     <div className="flex-1 p-6 space-y-6 overflow-auto">
+      <KiroDeviceIdsCard />
       {/* Hero Header */}
       <div className="page-hero">
         <div className="absolute inset-0 bg-grid-white/5" />

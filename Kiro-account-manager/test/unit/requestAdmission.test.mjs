@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
 import vm from 'node:vm'
 import { RequestAdmission, RequestAdmissionError, requiresRequestAdmission } from '../../src/main/proxy/requestAdmission.ts'
+import { validateUpstreamOptions } from '../../src/main/proxy/officialKeyPool.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -79,7 +80,7 @@ function harness(waitMs = 30000) {
   const declaration = source.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'ProxyServer')
   const methods = ['handleRequest', 'handleAdminApi', 'readBody', 'getAbortError', 'isAbortError', 'stop', 'updateConfig', 'sendError', 'isAnthropicPath', 'getAnthropicErrorType', 'sanitizeErrorMessage']
   const members = declaration.members.filter(node => methods.includes(node.name?.getText(source))).map(node => node.getText(source)).join('\n')
-  const context = vm.createContext({ Buffer, AbortController, RequestAdmission, RequestAdmissionError, requiresRequestAdmission,
+  const context = vm.createContext({ Buffer, AbortController, RequestAdmission, RequestAdmissionError, requiresRequestAdmission, validateUpstreamOptions,
     console: { log() {}, error() {} }, proxyLogger: { info() {}, warn() {} }, setTimeout, clearTimeout, clearInterval,
     clearAllCaches() {}, BodyTooLargeError: class extends Error { constructor(received, limit) { super('Body too large'); this.received = received; this.limit = limit } } })
   vm.runInContext(ts.transpileModule(`class Subject { ${members} };globalThis.Subject=Subject`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, context)

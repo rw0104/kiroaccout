@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { Play, Square, RefreshCw, Copy, Check, Server, Activity, AlertCircle, Globe, Zap, Loader2, FileText, Eye, EyeOff, Dices, Cpu, UserCheck, RotateCcw, Users, Clock, Settings2 } from 'lucide-react'
 import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label, Switch, Badge, Select } from '../ui'
 import { ProxySecurityPanel } from './ProxySecurityPanel'
+import { OfficialUpstreamSettings } from './OfficialUpstreamSettings'
+import { KeyGatewayPanel } from './KeyGatewayPanel'
 import { useAccountsStore } from '../../store/accounts'
 import { useTranslation } from '../../hooks/useTranslation'
 import { ProxyLogsDialog } from './ProxyLogsDialog'
@@ -11,6 +13,7 @@ import { ModelMappingDialog } from './ModelMappingDialog'
 import { AccountSelectDialog } from './AccountSelectDialog'
 import { ApiKeyManager } from './ApiKeyManager'
 import { ClientConfigDialog } from './ClientConfigDialog'
+import { LocalEndpointTesterCard } from './LocalEndpointTester'
 import { createPortal } from 'react-dom'
 
 function compactNumber(n: number): string {
@@ -1106,6 +1109,8 @@ export function ProxyPanel() {
       </Card>
 
       {/* v1.8 反代安全 / 可观测设置（独立卡片，可折叠） */}
+      <OfficialUpstreamSettings />
+      <KeyGatewayPanel />
       <ProxySecurityPanel
         config={config as unknown as Parameters<typeof ProxySecurityPanel>[0]['config']}
         setConfig={setConfig as unknown as Parameters<typeof ProxySecurityPanel>[0]['setConfig']}
@@ -1280,6 +1285,7 @@ export function ProxyPanel() {
       )}
 
       {/* API 端点说明 */}
+      <LocalEndpointTesterCard />
       <Card className="hover-lift">
         <CardHeader className="pb-2">
           <CardTitle className="text-base flex items-center gap-2">

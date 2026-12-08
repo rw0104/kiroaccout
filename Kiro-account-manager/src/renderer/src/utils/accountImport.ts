@@ -58,6 +58,7 @@ export function verifiedAccount(
     ...(sourceAccountNames.length ? { sourceAccountNames } : {}),
     password: credential.password,
     nickname: credential.nickname || email.split('@')[0] || undefined,
+    notes: credential.notes,
     idp: credential.provider,
     groupId,
     credentials: {

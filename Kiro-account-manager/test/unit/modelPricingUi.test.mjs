@@ -63,11 +63,14 @@ function harness(isEn, models = [model], privacyMode = false) {
             return require('../../src/shared/modelPricing.ts')
           if (name.includes('shared/accountSearch'))
             return require('../../src/shared/accountSearch.ts')
+          if (name.includes('shared/accountPrivacy'))
+            return require('../../src/shared/accountPrivacy.ts')
           if (name === '@/store/accounts')
             return {
               useAccountsStore: () => ({
                 maskEmail: () => 'synthetic@example.invalid',
                 maskNickname: () => 'Synthetic nickname',
+                maskPrivateValue: (_field, value) => privacyMode ? '********' : value || '',
                 privacyMode
               })
             }

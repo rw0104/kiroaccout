@@ -5,6 +5,10 @@ import { Card, CardContent, CardHeader, CardTitle, Button } from '../ui'
 import { Eye, EyeOff, RefreshCw, Clock, Trash2, Download, Upload, Globe, Repeat, Palette, Moon, Sun, Fingerprint, Info, ChevronDown, ChevronUp, Settings, Database, Layers, UserX, Monitor } from 'lucide-react'
 import { useState, useEffect } from 'react'
 import { ExportDialog } from '../accounts/ExportDialog'
+import { RefreshTasksCard } from '../RefreshTasksCard'
+import { BackupPlanCard } from '../BackupPlanCard'
+import { AppearanceControls } from '../AppearanceControls'
+import { AccountPortalSettings } from '../AccountPortalSettings'
 import { useTranslation } from '@/hooks/useTranslation'
 
 // 主题配置 - 按色系分组
@@ -603,6 +607,7 @@ export function SettingsPage() {
       </Card>
 
       {/* Token 刷新设置 */}
+      <RefreshTasksCard />
       <Card className="hover-lift">
         <CardHeader className="pb-2">
           <CardTitle className="text-base flex items-center gap-3">
@@ -1157,6 +1162,9 @@ export function SettingsPage() {
       </Card>
 
       {/* 配置同步（不含敏感凭据，便于多设备共享） */}
+      <BackupPlanCard />
+      <AppearanceControls />
+      <AccountPortalSettings isEn={isEn} />
       <ConfigSyncCard isEn={isEn} />
 
       {/* 导出对话框 */}

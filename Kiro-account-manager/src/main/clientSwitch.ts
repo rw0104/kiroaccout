@@ -104,8 +104,8 @@ export class ClientSwitchService {
     if (!validId(accountId) || selected !== undefined && !targets.includes(selected)) throw new Error('Invalid client selection')
     const inspectTargets = selected && this.deps.independentAuthDomains ? [selected] : targets
     if (this.deps.platformSupported && !this.deps.platformSupported()) return { targets: (selected ? [selected] : targets).map(target => ({ target, status: 'blocked',
-      message: '此版本的 CLI/Crew 连接目前仅支持 Windows；IDE 切号保持可用。',
-      messageEn: 'CLI/Crew connections in this release support Windows. IDE account switching remains available.' })) }
+      message: '此版本的 CLI/Crew 连接支持 Windows 和 macOS；当前平台请使用官方客户端登录。',
+      messageEn: 'CLI/Crew connections support Windows and macOS. Sign in with the official client on this platform.' })) }
     const access = this.deps.account(accountId)
     const principal = accessPrincipalFingerprint(access)
     const inspectedRuntimes = new Map<ExternalClientTarget, ClientSwitchRuntime>()

@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import vm from 'node:vm'
 import ts from 'typescript'
 import * as updaterModule from '../../src/main/appUpdater.ts'
+import * as shutdownModule from '../../src/main/managedShutdown.ts'
 const settleSetup = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 
 // Keep the actual updater wiring covered after removing the managed workspace
@@ -28,9 +29,11 @@ function setupFixture(t) {
     downloadUpdate: async () => { engine.emit('update-downloaded', { version: '1.10.5' }) },
     quitAndInstall: () => { calls.push('installer'); if (installerFails) throw Error('SYNTHETIC_PRIVATE_INSTALL_ERROR') }
   })
-  const context = vm.createContext({ ...updaterModule,
+  const context = vm.createContext({ ...updaterModule, ...shutdownModule,
+    managedShutdownGate: new shutdownModule.ManagedShutdownGate({ keys: () => undefined, confirmDiscard: async () => true }),
     appUpdateController: null, autoUpdater: engine, app: { isPackaged: true, getVersion: () => '1.10.4' },
     process: { platform: 'win32' }, publishUpdateState: () => {},
+    keyGatewayService: undefined,
     updateInstallSave: null, updatePoolWasRunning: false, mainPoolRefreshTimer: {}, isQuitting: false,
     stopMainPoolTokenRefresh: () => calls.push('pool-stop'), startMainPoolTokenRefresh: () => calls.push('pool-resume'),
     mainWindow: { isDestroyed: () => false, webContents: { id: 7, send: () => calls.push('save-request') } },
@@ -110,22 +113,28 @@ function handshake() {
     let updateInstallSave = null;
     let updateQuitRequested = false;
     let appUpdateController = null;
+    let keyGatewayService;
+    let accountPortalBrowser;
+    let gatewayQuitPending = false, isQuitting = false;
+    const { ManagedShutdownBusy, ManagedShutdownCancelled } = shutdownModule;
+    const managedShutdownGate = new shutdownModule.ManagedShutdownGate({ keys: () => undefined, confirmDiscard: async () => true });
+    const dialog = { showMessageBox: () => { throw new Error('Unexpected shutdown refusal') } };
     ${source.slice(prepareStart, prepareEnd)}
     ${source.slice(ackStart, ackEnd)}
     ${source.slice(quitStart, quitEnd)}
     return { prepare: prepareUpdateInstall, pending: () => updateInstallSave,
       setWindow: (value) => { mainWindow = value } };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
-  const main = new Function('initialWindow', 'ipcMain', 'app', 'randomUUID', 'setTimeout', 'clearTimeout', 'UpdatePreparationError', code)(
-    window, { on(_event, handler) { ack = handler } }, { on(_event, handler) { beforeQuit = handler } },
+  const main = new Function('initialWindow', 'ipcMain', 'app', 'randomUUID', 'setTimeout', 'clearTimeout', 'UpdatePreparationError', 'shutdownModule', code)(
+    window, { on(_event, handler) { ack = handler } }, { on(_event, handler) { beforeQuit = handler }, quit() { beforeQuit({ preventDefault() { assert.fail('prepared quit should proceed') } }) } },
     () => `synthetic-request-${++nextRequest}`,
     (callback, delay) => { assert.equal(delay, 15000); const key = {}; timers.set(key, callback); return key },
-    key => timers.delete(key), updaterModule.UpdatePreparationError
+    key => timers.delete(key), updaterModule.UpdatePreparationError, shutdownModule
   )
   return { ...main, window, sent, timers,
     confirm(success, senderId = 7, requestId = main.pending()?.requestId) { ack({ sender: { id: senderId } }, { requestId, success }) },
     timeout() { const [key, callback] = timers.entries().next().value; timers.delete(key); callback() },
-    close() { beforeQuit({ preventDefault() { assert.fail('ordinary close should not be blocked') } }) }
+    close() { beforeQuit({ preventDefault() {} }) }
   }
 }
 

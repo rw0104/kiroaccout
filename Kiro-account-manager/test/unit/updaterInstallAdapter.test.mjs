@@ -90,7 +90,7 @@ test('actual BaseUpdater scheduled quit is blocked after an asynchronous NSIS la
   })
   const controller = new AppUpdateController({ updater: engine, enabled: true, currentVersion: '1.7.6',
     notify() {}, prepareInstall: async () => {}, beforeInstall() {}, installFailed() { rollbacks++ } })
-  const gate = new Function('appUpdateController', `let updateQuitRequested = false; let updateInstallSave = null;
+  const gate = new Function('appUpdateController', `let updateQuitRequested = false; let updateInstallSave = null; let keyGatewayService; let accountPortalBrowser;
     return { mark() { updateQuitRequested = true }, beforeQuit: (${handlerCode}) };`)(controller)
   native.on('before-quit-for-update', () => gate.mark())
   const beforeQuit = gate.beforeQuit

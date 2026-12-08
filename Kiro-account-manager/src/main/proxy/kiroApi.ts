@@ -19,6 +19,7 @@ import type {
 import { proxyLogger } from './logger'
 import { executeRuntimeRequest, type RuntimeCallContext } from './kiroRuntime'
 import { requestControlPlane } from '../kiroControlPlane'
+import { executeHostedWebSearch, hostedSearchHistory } from '../kiroWebSearch'
 import { KIRO_LEGACY_IDENTITY } from '../../shared/kiroClientCompatibility'
 import { isRetiredModelId, ModelRequestError, type KiroModel } from '../../shared/modelCatalog'
 export type { KiroModel } from '../../shared/modelCatalog'
@@ -203,6 +204,7 @@ export const isPlaceholderProfileArn = _isPlaceholderProfileArn
  * - BuilderId → 占位符 ARN
  */
 function resolveProfileArn(account: ProxyAccount): string | undefined {
+  if (account.authMethod === 'api_key') return undefined
   if (account.profileArn && !isPlaceholderProfileArn(account.profileArn)) {
     return account.profileArn
   }
@@ -939,6 +941,7 @@ export function buildKiroPayload(
   if (messageOptions?.context?.clientAttribution !== undefined) {
     payload.runtimeContext = { clientAttribution: messageOptions.context.clientAttribution }
   }
+  if (messageOptions?.context?.hostedSearchDisabled === true) payload.runtimeContext = { ...payload.runtimeContext, hostedSearchDisabled: true }
 
   // ====== 第一阶段：按 token 估算成对裁剪旧 history ======
   // 避免 Kiro 后端 CONTENT_LENGTH_EXCEEDS_THRESHOLD（token 维度的拒绝）
@@ -1061,6 +1064,7 @@ function fingerprintFromHistory(history: KiroHistoryMessage[]): string | undefin
 
 // 清除所有内存缓存
 export function clearAllCaches(): { conversation: number; model: number } {
+  hostedSearchHistory.clear()
   const conversationCount = conversationCache.size
   conversationCache.clear()
   return { conversation: conversationCount, model: 0 }
@@ -1111,8 +1115,10 @@ export async function callKiroApiStream(
   _preferredEndpoint?: 'runtime' | 'codewhisperer' | 'amazonq' | 'amazonq-cli',
   context?: RuntimeCallContext
 ): Promise<void> {
-  await executeRuntimeRequest({
+  const execute = context?.hostedWebSearch ? executeHostedWebSearch : executeRuntimeRequest
+  await execute({
     account, payload, onChunk, onComplete, onError, signal,
+    ...(context?.hostedWebSearch ? { maxSearchCalls: context.hostedWebSearchMaxCalls, scope: context.hostedSearchScope } : {}),
     agentMode: configuredAgentMode,
     modeIdentifier: context?.modeIdentifier,
     clientAttribution: context?.clientAttribution ?? payload.runtimeContext?.clientAttribution,
@@ -1258,11 +1264,12 @@ export async function fetchKiroModels(account: ProxyAccount, signal?: AbortSigna
   const allModels: KiroModel[] = []
   const seenTokens = new Set<string>()
   let nextToken: string | undefined
-  const enterprise = account.provider === 'Enterprise' || account.provider === 'ExternalIdp' || account.authMethod === 'external_idp'
+  const apiKey = account.authMethod === 'api_key'
+  const enterprise = !apiKey && (account.provider === 'Enterprise' || account.provider === 'ExternalIdp' || account.authMethod === 'external_idp')
   // A selected authenticated profile wins. Personal identities without one use
   // the official fixed profile in the shared ControlPlane identity resolver.
   // The old invented enterprise fallback is never an authenticated profile.
-  const profileArn = account.profileArn && !/^arn:aws:codewhisperer:[a-z0-9-]+:610548660232:profile\/VNECVYCYYAWN$/.test(account.profileArn) ? account.profileArn : undefined
+  const profileArn = !apiKey && account.profileArn && !/^arn:aws:codewhisperer:[a-z0-9-]+:610548660232:profile\/VNECVYCYYAWN$/.test(account.profileArn) ? account.profileArn : undefined
   if (enterprise && !profileArn) throw new ModelRequestError('An authenticated organization profile is required to load models. Sign in again and select a profile.')
   const identity = { ...account, profileArn }
   // IDE 1.4.26 uses AWS JSON 1.0 POST /, despite the SDK's retained REST

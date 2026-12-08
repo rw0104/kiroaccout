@@ -49,9 +49,10 @@ function fixture(initial = []) {
     getAppVersion: async () => 'synthetic-version',
     loadAccounts: async () => clone(persisted)
   } }
+  const listControls = createRequire(import.meta.url)('../../src/shared/accountListControls.ts')
   const deps = {
     get, set, emptyOutcome, planBackupRestore, executeCredentialImport, matchesAccountSearch, mergeSourceAccountNames,
-    resolveExistingDuplicate, normalizeCredentialRecord, normalizeAccountSubscription,
+    resolveExistingDuplicate, normalizeCredentialRecord, normalizeAccountSubscription, ...listControls,
     window, consumedImportTokens: new Map(), lastSaveError: null, pendingRotationHealth: new WeakMap(),
     enqueueAccountImport: work => work(), uuidv4: () => 'generated-id', generateRandomMachineId: () => 'f'.repeat(64),
     DEFAULT_PROXY_POOL_CONFIG: {}, syncLocalSsoAccountAsync: async () => {},

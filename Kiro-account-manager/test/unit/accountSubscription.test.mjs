@@ -112,7 +112,8 @@ function storeFixture(accounts = [], api = {}) {
   const effects = { saveToStorage: async () => { saves++ }, applyTheme() {}, startAutoSave() {}, updateAccountStatus() { throw new Error('Unexpected error path') } }
   const get = () => ({ ...state, ...storeActions, ...effects })
   const set = update => Object.assign(state, typeof update === 'function' ? update(state) : update)
-  const context = vm.createContext({ pendingRotationHealth: new WeakMap(), ...subscriptions, get, set, window: { api }, console: { log() {}, error() {} },
+  const listControls = createRequire(import.meta.url)('../../src/shared/accountListControls.ts')
+  const context = vm.createContext({ pendingRotationHealth: new WeakMap(), ...subscriptions, ...listControls, get, set, window: { api }, console: { log() {}, error() {} },
     uuidv4: () => `synthetic-${++nextId}`, generateRandomMachineId: () => 'synthetic-machine', DEFAULT_PROXY_POOL_CONFIG: {},
     queueMicrotask() {}, Map, Set })
   vm.runInContext(script, context)

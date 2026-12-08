@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { applyManagerTokenRotation } from '../../src/main/managerAccountRefresh.ts'
+import { createAccountTrashGuard } from '../../src/main/accountTrashService.ts'
+import { InstanceOwnershipError } from '../../src/main/kiroInstanceOwnership.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const quiet = { log() {}, warn() {}, error() {} }
@@ -23,6 +25,7 @@ function harness({ saveFails = false, suspended = false, duringRefresh } = {}) {
   let saved = { accounts: { synthetic: { id: original.id, idp: original.provider, credentials: { ...original } } } }
   const result = { success: true, accessToken: 'SYNTHETIC_NEW_ACCESS', refreshToken: 'SYNTHETIC_NEW_REFRESH', expiresIn: 3600 }
   Object.assign(context, { applyManagerTokenRotation, proxyServer: { getAccountPool: () => pool },
+    assertManagedAccountNotTrashed: input => createAccountTrashGuard(saved).assert(input), InstanceOwnershipError,
     instanceAccountOwnership: { beginOperation: () => () => {} },
     store: { get: () => saved, set: (_key, value) => { if (saveFails) throw new Error('synthetic disk failure'); saved = value } },
     pendingStoreWrites: new Map(), lastSavedData: undefined, mainWindow: undefined,

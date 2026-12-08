@@ -46,8 +46,8 @@ export function crewAccessContractDigest(readSource: (relativePath: string) => s
   return hash.digest('hex')
 }
 
-function sourceReader(bundleDirectory: string): (relativePath: string) => string {
-  const root = join(bundleDirectory, 'Lib/site-packages/kiro_crew')
+function sourceReader(bundleDirectory: string, platform: NodeJS.Platform = 'win32'): (relativePath: string) => string {
+  const root = join(bundleDirectory, platform === 'darwin' ? 'lib/python3.12/site-packages/kiro_crew' : 'Lib/site-packages/kiro_crew')
   return relativePath => {
     const path = join(root, ...relativePath.split('/'))
     const stat = lstatSync(path)
@@ -59,18 +59,18 @@ function sourceReader(bundleDirectory: string): (relativePath: string) => string
 }
 
 /** Select by the actual access implementation, never by a permissive version range. */
-export function crewAccessContractFiles(bundleDirectory: string): readonly string[] {
+export function crewAccessContractFiles(bundleDirectory: string, platform: NodeJS.Platform = 'win32'): readonly string[] {
   try {
-    const coreDigest = crewAccessContractDigest(sourceReader(bundleDirectory))
+    const coreDigest = crewAccessContractDigest(sourceReader(bundleDirectory, platform))
     const contract = CREW_ACCESS_CONTRACTS.find(entry => entry.coreDigest === coreDigest)
     if (!contract) throw new Error()
     return contract.files
   } catch { throw new ClientCompatibilityError('unsupported-client-contract') }
 }
 
-export function assertCrewAccessContract(bundleDirectory: string): void {
+export function assertCrewAccessContract(bundleDirectory: string, platform: NodeJS.Platform = 'win32'): void {
   try {
-    const read = sourceReader(bundleDirectory)
+    const read = sourceReader(bundleDirectory, platform)
     const coreDigest = crewAccessContractDigest(read)
     const contract = CREW_ACCESS_CONTRACTS.find(entry => entry.coreDigest === coreDigest)
     if (!contract || crewAccessContractDigest(read, contract.files) !== contract.digest) throw new Error()

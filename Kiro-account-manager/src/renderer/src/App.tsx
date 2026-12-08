@@ -3,6 +3,10 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { motion, AnimatePresence } from 'framer-motion'
 import { AccountManager } from './components/accounts'
+import { OfficialKeysPage } from './components/pages/OfficialKeysPage'
+import { connectRefreshTaskEvents } from './store/refreshTasks'
+import { TopNav } from './components/layout/TopNav'
+import { useAppearanceStore } from './store/appearance'
 import { Sidebar, TitleBar, type PageType } from './components/layout'
 import { HomePage, AboutPage, SettingsPage, MachineIdPage, KiroSettingsPage, ProxyPage, KProxyPage, ProxyPoolPage, WebhooksPage, DiagnosePage, ConfigSyncPage, RegisterPage, SubscriptionPage, LogsPage } from './components/pages'
 import { useWebhookStore } from './store/webhooks'
@@ -18,12 +22,17 @@ const TRAY_UPDATE_DEBOUNCE_MS = 400
 const BACKGROUND_RESULT_FLUSH_MS = 120
 
 function App(): React.JSX.Element {
+  useEffect(() => connectRefreshTaskEvents(), [])
+  const layout = useAppearanceStore(state => state.layout)
+  const controlSize = useAppearanceStore(state => state.controlSize)
+  useEffect(() => { document.documentElement.dataset.controlSize = controlSize }, [controlSize])
   const isWindowVisible = useWindowVisibility()
   useEffect(() => {
     document.documentElement.dataset.windowActive = String(isWindowVisible)
     return () => { delete document.documentElement.dataset.windowActive }
   }, [isWindowVisible])
   const [currentPage, setCurrentPage] = useState<PageType>('home')
+  useEffect(() => window.api.onShowOfficialKeyResults(() => setCurrentPage('officialKeys')), [])
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true)
 
   const {
@@ -370,6 +379,8 @@ function App(): React.JSX.Element {
         return <HomePage />
       case 'accounts':
         return <AccountManager />
+      case 'officialKeys':
+        return <OfficialKeysPage />
       case 'machineId':
         return <MachineIdPage />
       case 'kiroSettings':
@@ -406,13 +417,13 @@ function App(): React.JSX.Element {
   return (
     <div className="h-screen ambient-bg overflow-hidden flex flex-col">
       <TitleBar />
-      <div className="flex-1 min-h-0 flex gap-2 p-2">
-        <Sidebar
+      <div className={`flex-1 min-h-0 flex gap-2 p-2 ${layout === 'top' ? 'flex-col' : ''}`}>
+        {layout === 'top' ? <TopNav currentPage={currentPage} onPageChange={setCurrentPage} /> : <Sidebar
           currentPage={currentPage}
           onPageChange={setCurrentPage}
           collapsed={sidebarCollapsed}
           onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
-        />
+        />}
         <main className="flex-1 min-w-0 overflow-hidden rounded-3xl page-surface">
           <AnimatePresence mode="wait">
             <motion.div
