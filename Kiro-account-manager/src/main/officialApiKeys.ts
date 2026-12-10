@@ -537,7 +537,7 @@ export class OfficialKeysService {
           uncertain ? 'creation_uncertain' : `http_${response.status}`,
           uncertain
             ? '创建结果未确认，请先查询官方Key列表后核对。'
-            : `官方服务返回 HTTP ${response.status}。${response.status === 403 ? '请检查套餐、组织策略与访问权限。' : response.status === 402 ? '额度或Key数量已达到限制。' : response.status === 429 ? '请求频率受限，请稍后重试。' : '请检查凭证与请求条件。'}`,
+            : `官方服务返回 HTTP ${response.status}。${response.status === 401 ? '请检查 Key 是否有效以及所选区域是否正确。' : response.status === 403 ? '请检查 Key 区域、套餐、组织策略与访问权限。' : response.status === 402 ? '额度或Key数量已达到限制。' : response.status === 429 ? '请求频率受限，请稍后重试。' : '请检查凭证、区域与请求条件。'}`,
           uncertain
         )
       }
@@ -585,6 +585,7 @@ export class OfficialKeysService {
         TokenType: 'API_KEY',
         'Content-Type': 'application/x-amz-json-1.0',
         'x-amz-target': `KiroControlPlaneBearerService.${operation}`,
+        'User-Agent': 'kiroaccout',
         'amz-sdk-request': 'attempt=1; max=1'
       },
       body: JSON.stringify({ origin: 'AI_EDITOR', ...(nextToken ? { nextToken } : {}) })

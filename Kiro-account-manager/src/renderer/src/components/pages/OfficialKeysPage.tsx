@@ -26,7 +26,9 @@ import {
   ExternalLink,
   AlertCircle,
   CheckCircle2,
-  Sparkles
+  Sparkles,
+  Loader2,
+  Gauge
 } from 'lucide-react'
 import { Button, Badge } from '../ui'
 import { useAccountsStore } from '@/store/accounts'
@@ -50,6 +52,11 @@ import type {
   OfficialKeyRefreshSettings
 } from '../../../../shared/officialApiKeys'
 import type { KeyGatewayStatus } from '../../../../shared/keyGateway'
+import {
+  COMMON_OFFICIAL_KEY_REGIONS,
+  daysUntilQuotaReset,
+  summarizeOfficialKeyQuota
+} from '../../../../shared/officialKeyQuota'
 
 interface ProxyStatusSnapshot {
   running: boolean
@@ -93,6 +100,8 @@ export function OfficialKeysPage(): React.JSX.Element {
   const [error, setError] = useState('')
   const [showImport, setShowImport] = useState(false)
   const [importText, setImportText] = useState('')
+  const [autoRefreshAfterImport, setAutoRefreshAfterImport] = useState(true)
+  const [refreshingIds, setRefreshingIds] = useState<Set<string>>(() => new Set())
   const [exportWithRegion, setExportWithRegion] = useState(true)
   const [region, setRegion] = useState('us-east-1')
   const [createAccounts, setCreateAccounts] = useState<Set<string> | null>(null)
@@ -511,13 +520,41 @@ export function OfficialKeysPage(): React.JSX.Element {
     return false
   }
 
+  const refreshSingleKey = async (id: string): Promise<void> => {
+    setRefreshingIds((prev) => {
+      const next = new Set(prev)
+      next.add(id)
+      return next
+    })
+    setError('')
+    try {
+      const result = await window.api.officialKeys.refresh(id)
+      if (result.success) {
+        setKeys((prev) => prev.map((item) => (item.id === id ? result.data : item)))
+        setMessage(`已更新「${mask('nickname', result.data.name)}」的最新额度`)
+      } else {
+        await fetchList()
+        setError(result.error)
+      }
+    } catch (e) {
+      await fetchList().catch(() => {})
+      setError(e instanceof Error ? e.message : '额度查询失败')
+    } finally {
+      setRefreshingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
+    }
+  }
+
   const refreshMany = (ids: string[]): void => {
     void run(async () => {
       const result = unwrap(await window.api.officialKeys.refreshMany(ids))
       setMessage(
         result.skipped
           ? '上一轮刷新尚未结束或没有可刷新的Key，本轮已跳过。'
-          : '刷新已开始，可在任务中心或任务日志查看进度。'
+          : `已开始查询 ${ids.length} 把 Key 的额度，完成后会自动更新。`
       )
       setRefreshState(unwrap(await window.api.officialKeys.refreshState()))
     })
@@ -582,6 +619,11 @@ export function OfficialKeysPage(): React.JSX.Element {
   }
 
   const enabledCount = useMemo(() => keys.filter((k) => k.enabled).length, [keys])
+  const quotaOverview = useMemo(() => summarizeOfficialKeyQuota(filtered), [filtered])
+  const uncheckedKeyIds = useMemo(
+    () => filtered.filter((k) => k.enabled && !k.usage && k.status !== 'error').map((k) => k.id),
+    [filtered]
+  )
   const activeGatewayKey = useMemo(
     () => (gatewayStatus?.keyId ? keys.find((k) => k.id === gatewayStatus.keyId) : undefined),
     [gatewayStatus?.keyId, keys]
@@ -605,6 +647,14 @@ export function OfficialKeysPage(): React.JSX.Element {
     const usedPercent = key.usage
       ? Math.min(100, Math.max(0, (key.usage.percentUsed ?? 0) * 100))
       : 0
+    const resetDays = daysUntilQuotaReset(key.usage?.nextResetDate)
+    const isRefreshingThis = refreshingIds.has(key.id)
+    const activeAddOns = key.usage?.addOnCredits?.filter((pack) => pack.status === 'active') ?? []
+    const addOnRemaining = activeAddOns.reduce((sum, pack) => sum + pack.remaining, 0)
+    const hasTrial = (key.usage?.freeTrialLimit ?? 0) > 0
+    const hasBonuses = (key.usage?.bonuses?.length ?? 0) > 0
+    const hasAddOns = activeAddOns.length > 0 || (key.usage?.addOnLimit ?? 0) > 0
+    const hasBreakdown = hasTrial || hasBonuses || hasAddOns
     const isGwActive = !!gatewayStatus?.running && gatewayStatus.keyId === key.id
     const isProxyActive = isKeyUsedByProxy(key)
     const isSpecificProxyActive =
@@ -701,22 +751,50 @@ export function OfficialKeysPage(): React.JSX.Element {
         </div>
 
         {/* 额度可视化区 */}
-        <div className="rounded-xl bg-muted/35 border border-border/50 px-3 py-2 space-y-1.5">
-          <div className="flex items-center justify-between text-xs tabular-nums">
-            <span className="text-muted-foreground">
+        <div className="rounded-xl bg-muted/35 border border-border/50 px-3 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+            <span className="text-muted-foreground flex items-center gap-1.5 flex-wrap">
               {key.usage ? (
                 <>
-                  已用 <strong className="text-foreground">{key.usage.current.toFixed(2)}</strong> /{' '}
-                  {key.usage.limit.toFixed(2)}
+                  <span>
+                    已用 <strong className="text-foreground">{key.usage.current.toFixed(2)}</strong>{' '}
+                    / {key.usage.limit.toFixed(2)}
+                  </span>
+                  <span className="text-[11px] px-1.5 py-0.2 rounded-md bg-muted text-muted-foreground">
+                    {usedPercent.toFixed(1)}%
+                  </span>
                 </>
               ) : (
-                '额度待刷新'
+                <span className="flex items-center gap-2">
+                  <span>{isRefreshingThis ? '正在查询额度…' : '尚未查询额度'}</span>
+                  {!isRefreshingThis && (
+                    <button
+                      type="button"
+                      className="text-primary hover:underline font-medium"
+                      onClick={() => void refreshSingleKey(key.id)}
+                    >
+                      立即查询
+                    </button>
+                  )}
+                </span>
               )}
             </span>
-            <span className="font-medium text-foreground">
+            <span
+              className={cn(
+                'font-semibold shrink-0',
+                key.usage
+                  ? usedPercent >= 95
+                    ? 'text-destructive'
+                    : usedPercent >= 80
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-foreground'
+                  : 'text-muted-foreground'
+              )}
+            >
               {key.usage ? `剩余 ${remaining.toFixed(2)}` : '—'}
             </span>
           </div>
+
           {key.usage && (
             <div className="h-1.5 rounded-full bg-muted overflow-hidden">
               <div
@@ -732,13 +810,48 @@ export function OfficialKeysPage(): React.JSX.Element {
               />
             </div>
           )}
+
+          {/* 额度分项明细（基础 / 免费试用 / 奖励积分 / 充值包） */}
+          {key.usage && hasBreakdown && viewMode !== 'compact' && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums pt-0.5">
+              <span className="px-2 py-0.5 rounded-md bg-background/70 border border-border/50 text-muted-foreground">
+                基础 {key.usage.baseCurrent.toFixed(1)}/{key.usage.baseLimit.toFixed(1)}
+              </span>
+              {hasTrial && (
+                <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                  试用 {key.usage.freeTrialCurrent.toFixed(1)}/{key.usage.freeTrialLimit.toFixed(1)}
+                  {key.usage.freeTrialExpiry
+                    ? ` · 止 ${new Date(key.usage.freeTrialExpiry).toLocaleDateString()}`
+                    : ''}
+                </span>
+              )}
+              {hasBonuses &&
+                key.usage.bonuses.map((bonus) => (
+                  <span
+                    key={bonus.code}
+                    className="px-2 py-0.5 rounded-md bg-violet-500/10 border border-violet-500/20 text-violet-700 dark:text-violet-300"
+                  >
+                    {bonus.name} {bonus.current.toFixed(1)}/{bonus.limit.toFixed(1)}
+                    {bonus.expiresAt ? ` · 止 ${new Date(bonus.expiresAt).toLocaleDateString()}` : ''}
+                  </span>
+                ))}
+              {hasAddOns && (
+                <span className="px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/20 text-sky-700 dark:text-sky-300">
+                  充值包 剩 {addOnRemaining.toFixed(1)}
+                  {activeAddOns[0]?.expiresAt
+                    ? ` · 止 ${new Date(activeAddOns[0].expiresAt).toLocaleDateString()}`
+                    : ''}
+                </span>
+              )}
+            </div>
+          )}
+
           {viewMode !== 'compact' && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
               <span>
-                重置{' '}
                 {key.usage?.nextResetDate
-                  ? new Date(key.usage.nextResetDate).toLocaleDateString()
-                  : '—'}
+                  ? `${resetDays !== undefined ? `${resetDays} 天后重置` : '重置'} · ${new Date(key.usage.nextResetDate).toLocaleDateString()}`
+                  : '重置时间 —'}
               </span>
               <span>检查 {date(key.checkedAt)}</span>
               {key.userId && <span className="truncate">{mask('userId', key.userId)}</span>}
@@ -748,12 +861,29 @@ export function OfficialKeysPage(): React.JSX.Element {
         </div>
 
         {key.error && (
-          <p className="text-xs text-destructive bg-destructive/8 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate" title={key.error}>
-              {key.error}
+          <div className="text-xs text-destructive bg-destructive/8 border border-destructive/20 rounded-xl px-2.5 py-2 flex items-start justify-between gap-2">
+            <span className="flex items-start gap-1.5 min-w-0">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span className="break-words">{key.error}</span>
             </span>
-          </p>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                className="px-1.5 py-0.5 rounded-md bg-background/80 text-foreground hover:bg-background text-[11px] border border-border/60"
+                onClick={() => setEditKey({ ...key })}
+              >
+                核对区域
+              </button>
+              <button
+                type="button"
+                disabled={isRefreshingThis}
+                className="px-1.5 py-0.5 rounded-md bg-background/80 text-foreground hover:bg-background text-[11px] border border-border/60 disabled:opacity-50"
+                onClick={() => void refreshSingleKey(key.id)}
+              >
+                重试
+              </button>
+            </div>
+          </div>
         )}
 
         {/* 操作区：左侧主启动动作，右侧管理动作 */}
@@ -808,12 +938,16 @@ export function OfficialKeysPage(): React.JSX.Element {
               size="sm"
               variant="ghost"
               className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-              disabled={busy}
-              onClick={() => refreshMany([key.id])}
-              title="刷新此 Key 额度"
+              disabled={isRefreshingThis}
+              onClick={() => void refreshSingleKey(key.id)}
+              title="立即查询此 Key 最新额度"
             >
-              <RefreshCw className="h-3 w-3" />
-              刷新
+              {isRefreshingThis ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3" />
+              )}
+              {isRefreshingThis ? '查询中' : '刷新'}
             </Button>
             <Button
               size="sm"
@@ -1086,6 +1220,85 @@ export function OfficialKeysPage(): React.JSX.Element {
             </div>
           </div>
         </div>
+
+        {/* 额度总览 KPI 条：一眼掌握全部已启用 Key 的总剩余额度与查询覆盖度 */}
+        {keys.length > 0 && (
+          <div className="relative mt-2.5 rounded-2xl border border-border/60 bg-background/60 px-3.5 py-2.5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+            <div className="flex items-center gap-2">
+              <Gauge className="h-4 w-4 text-primary shrink-0" />
+              <span className="text-muted-foreground">当前筛选总剩余</span>
+              <strong className="text-sm font-bold text-foreground tabular-nums">
+                {quotaOverview.totalRemaining.toFixed(2)}
+              </strong>
+              <span className="text-muted-foreground tabular-nums">
+                （已用 {quotaOverview.totalUsed.toFixed(2)} / {quotaOverview.totalLimit.toFixed(2)}
+                {quotaOverview.totalLimit > 0 ? ` · ${quotaOverview.percentUsed.toFixed(1)}%` : ''}）
+              </span>
+            </div>
+
+            {quotaOverview.totalLimit > 0 && (
+              <div className="w-24 h-1.5 rounded-full bg-muted overflow-hidden hidden sm:block">
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-[width] duration-300',
+                    quotaOverview.percentUsed >= 95
+                      ? 'bg-destructive'
+                      : quotaOverview.percentUsed >= 80
+                        ? 'bg-amber-500'
+                        : 'bg-primary'
+                  )}
+                  style={{ width: `${quotaOverview.percentUsed}%` }}
+                />
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 flex-wrap ml-auto tabular-nums">
+              <button
+                type="button"
+                onClick={() => setStatusFilter(statusFilter === 'active' ? 'all' : 'active')}
+                className={cn(
+                  'px-2 py-0.5 rounded-full border text-[11px] transition-colors',
+                  statusFilter === 'active'
+                    ? 'bg-emerald-500 text-white border-emerald-500'
+                    : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20 hover:bg-emerald-500/15'
+                )}
+              >
+                已查 {quotaOverview.checkedKeys}
+              </button>
+              {quotaOverview.lowQuotaKeys + quotaOverview.exhaustedKeys > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/20 text-[11px]">
+                  低额度/耗尽 {quotaOverview.lowQuotaKeys + quotaOverview.exhaustedKeys}
+                </span>
+              )}
+              {quotaOverview.errorKeys > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter(statusFilter === 'error' ? 'all' : 'error')}
+                  className={cn(
+                    'px-2 py-0.5 rounded-full border text-[11px] transition-colors',
+                    statusFilter === 'error'
+                      ? 'bg-destructive text-destructive-foreground border-destructive'
+                      : 'bg-destructive/10 text-destructive border-destructive/20 hover:bg-destructive/15'
+                  )}
+                >
+                  异常 {quotaOverview.errorKeys}
+                </button>
+              )}
+              {uncheckedKeyIds.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2.5 text-[11px] rounded-full border-primary/40 text-primary hover:bg-primary/10"
+                  disabled={busy}
+                  onClick={() => refreshMany(uncheckedKeyIds)}
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  查询待刷新 ({uncheckedKeyIds.length})
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
       </header>
 
       {/* 工具栏：搜索、筛选、分段视图切换 */}
@@ -1764,13 +1977,19 @@ export function OfficialKeysPage(): React.JSX.Element {
             格式。自动跳过重复项并加密保存到安全存储库。
           </p>
           <label className="block space-y-1 text-xs">
-            <span className="text-muted-foreground font-medium">默认区域</span>
+            <span className="text-muted-foreground font-medium">默认区域（若与 Key 归属区不一致将无法查询额度）</span>
             <input
+              list="official-key-common-regions"
               className="border border-input bg-background rounded-xl p-2 w-full text-sm"
               aria-label="默认区域"
               value={region}
               onChange={(e) => setRegion(e.target.value)}
             />
+            <datalist id="official-key-common-regions">
+              {COMMON_OFFICIAL_KEY_REGIONS.map((item) => (
+                <option key={item} value={item} />
+              ))}
+            </datalist>
           </label>
           <label className="block space-y-1 text-xs">
             <span className="text-muted-foreground font-medium">Key 内容</span>
@@ -1782,6 +2001,14 @@ export function OfficialKeysPage(): React.JSX.Element {
               value={importText}
               onChange={(e) => setImportText(e.target.value)}
             />
+          </label>
+          <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoRefreshAfterImport}
+              onChange={(e) => setAutoRefreshAfterImport(e.target.checked)}
+            />
+            导入完成后立即自动查询新 Key 额度
           </label>
           <div className="flex justify-end gap-2 pt-1">
             <Button
@@ -1798,13 +2025,30 @@ export function OfficialKeysPage(): React.JSX.Element {
               disabled={busy || !importText.trim()}
               onClick={() =>
                 void run(async () => {
+                  const existingIds = new Set(keys.map((item) => item.id))
                   const result = unwrap(await window.api.officialKeys.import(importText, region))
-                  setMessage(`新增 ${result.added}，重复 ${result.duplicate}，无效 ${result.invalid}`)
+                  const latest = unwrap(await window.api.officialKeys.list())
+                  setKeys(latest.keys)
+                  setGroups(latest.groups)
+                  const addedIds = latest.keys
+                    .filter((item) => item.enabled && !existingIds.has(item.id))
+                    .map((item) => item.id)
+                  let autoNote = ''
+                  if (autoRefreshAfterImport && addedIds.length > 0) {
+                    const started = await window.api.officialKeys.refreshMany(addedIds)
+                    if (started.success && !started.data.skipped) {
+                      autoNote = '，已自动开始查询额度'
+                      const ref = await window.api.officialKeys.refreshState()
+                      if (ref.success) setRefreshState(ref.data)
+                    }
+                  }
+                  setMessage(
+                    `新增 ${result.added}，重复 ${result.duplicate}，无效 ${result.invalid}${autoNote}`
+                  )
                   if (!result.invalid) {
                     setShowImport(false)
                     setImportText('')
                   }
-                  await fetchList()
                 })
               }
             >
@@ -1835,11 +2079,17 @@ export function OfficialKeysPage(): React.JSX.Element {
           <label className="block space-y-1 text-xs">
             <span className="text-muted-foreground font-medium">区域</span>
             <input
+              list="official-key-edit-regions"
               className="border border-input bg-background rounded-xl p-2 w-full text-sm"
               aria-label="Key区域"
               value={editKey.region}
               onChange={(e) => setEditKey({ ...editKey, region: e.target.value })}
             />
+            <datalist id="official-key-edit-regions">
+              {COMMON_OFFICIAL_KEY_REGIONS.map((item) => (
+                <option key={item} value={item} />
+              ))}
+            </datalist>
           </label>
           <label className="block space-y-1 text-xs">
             <span className="text-muted-foreground font-medium">备注</span>

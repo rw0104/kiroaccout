@@ -5,6 +5,8 @@ import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { RefreshTaskService } from '../../src/main/refreshTasks.ts'
 import { syncOfficialKeyPool, sourceAllowsAccount } from '../../src/main/proxy/officialKeyPool.ts'
+import { summarizeOfficialKeyQuota, daysUntilQuotaReset } from '../../src/shared/officialKeyQuota.ts'
+import type { OfficialKeySummary } from '../../src/shared/officialApiKeys.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
 const poolContext = vm.createContext({ exports: {}, console: { log() {}, warn() {} } })
@@ -108,4 +110,94 @@ test('main/index.ts proxy-sync-accounts never wipes official API keys with pool.
   assert.doesNotMatch(block, /pool\.clear\(\)/)
   assert.match(block, /existing\.authMethod !== 'api_key'/)
   assert.match(block, /server\.synchronizeOfficialKeys\(\)/)
+})
+
+test('summarizeOfficialKeyQuota aggregates enabled totals, trial/add-on remainings and status counters accurately', () => {
+  const keys: OfficialKeySummary[] = [
+    {
+      id: 'k1',
+      name: 'Primary',
+      prefix: 'ksk_1111',
+      region: 'us-east-1',
+      enabled: true,
+      createdAt: 1,
+      status: 'active',
+      usage: {
+        current: 120,
+        limit: 500,
+        totalCurrent: 120,
+        totalLimit: 500,
+        percentUsed: 0.24,
+        lastUpdated: 100,
+        baseCurrent: 100,
+        baseLimit: 400,
+        freeTrialCurrent: 10,
+        freeTrialLimit: 50,
+        bonuses: [],
+        addOnCredits: [{ id: 'a1', current: 10, limit: 50, remaining: 40, status: 'active' }],
+        addOnCurrent: 10,
+        addOnLimit: 50,
+        nextResetDate: '2026-12-20T00:00:00Z'
+      }
+    },
+    {
+      id: 'k2',
+      name: 'LowQuota',
+      prefix: 'ksk_2222',
+      region: 'eu-central-1',
+      enabled: true,
+      createdAt: 2,
+      status: 'active',
+      usage: {
+        current: 90,
+        limit: 100,
+        totalCurrent: 90,
+        totalLimit: 100,
+        percentUsed: 0.9,
+        lastUpdated: 100,
+        baseCurrent: 90,
+        baseLimit: 100,
+        freeTrialCurrent: 0,
+        freeTrialLimit: 0,
+        bonuses: [],
+        addOnCredits: [],
+        addOnCurrent: 0,
+        addOnLimit: 0
+      }
+    },
+    {
+      id: 'k3',
+      name: 'Unchecked',
+      prefix: 'ksk_3333',
+      region: 'us-east-1',
+      enabled: true,
+      createdAt: 3,
+      status: 'unknown'
+    },
+    {
+      id: 'k4',
+      name: 'DisabledKey',
+      prefix: 'ksk_4444',
+      region: 'us-east-1',
+      enabled: false,
+      createdAt: 4,
+      status: 'error'
+    }
+  ]
+
+  const overview = summarizeOfficialKeyQuota(keys)
+  assert.equal(overview.totalKeys, 4)
+  assert.equal(overview.enabledKeys, 3)
+  assert.equal(overview.checkedKeys, 2)
+  assert.equal(overview.uncheckedKeys, 1)
+  assert.equal(overview.errorKeys, 1)
+  assert.equal(overview.lowQuotaKeys, 1)
+  assert.equal(overview.exhaustedKeys, 0)
+  assert.equal(overview.totalUsed, 210)
+  assert.equal(overview.totalLimit, 600)
+  assert.equal(overview.totalRemaining, 390)
+  assert.equal(overview.freeTrialRemaining, 40)
+  assert.equal(overview.addOnRemaining, 40)
+  assert.equal(daysUntilQuotaReset('2026-12-20T00:00:00Z', Date.parse('2026-12-10T00:00:00Z')), 10)
+  assert.equal(daysUntilQuotaReset(undefined), undefined)
 })
