@@ -7,6 +7,8 @@ import { RefreshTaskService } from '../../src/main/refreshTasks.ts'
 import { OfficialKeysService, OfficialKeyError } from '../../src/main/officialApiKeys.ts'
 import { OutboundAuditService } from '../../src/main/outboundAudit.ts'
 import { registerAccountLivenessIpc } from '../../src/main/ipc/accountLiveness.ts'
+import { supportsGatewayOverrides } from '../../src/main/keyGatewayCompatibility.ts'
+import { KeyGatewayService } from '../../src/main/keyGateway.ts'
 import { syncOfficialKeyPool, sourceAllowsAccount } from '../../src/main/proxy/officialKeyPool.ts'
 import { summarizeOfficialKeyQuota, daysUntilQuotaReset } from '../../src/shared/officialKeyQuota.ts'
 import type { OfficialKeySummary } from '../../src/shared/officialApiKeys.ts'
@@ -393,4 +395,25 @@ test('globals.css avoids continuous idle GPU burn from 80px blur animations and 
   assert.doesNotMatch(css, /animation:\s*ambient-float-a/)
   assert.doesNotMatch(css, /animation:\s*rotate-gradient/)
   assert.doesNotMatch(css, /filter:\s*blur\((?:80|100)px\)/)
+})
+
+test('supportsGatewayOverrides matches valid 1.6.42 bundles quickly without regex backtracking and KeyGatewayService reports IDE auth state', async () => {
+  const largePadding = 'a'.repeat(2 * 1024 * 1024)
+  const sample = `${largePadding};getConfiguration("codewhisperer.config");_go("krsEndpoints");_go("cpsEndpoints");controlPlaneEndpoint;t.inspect(e)`
+  const start = Date.now()
+  assert.equal(supportsGatewayOverrides('1.6.42', sample), true)
+  assert.equal(supportsGatewayOverrides('1.6.43', sample), false)
+  assert.equal(supportsGatewayOverrides('1.6.42', `${largePadding};("krsEndpoints")("cpsEndpoints")`), false)
+  assert.ok(Date.now() - start < 500, 'compatibility check must not backtrack across megabytes')
+
+  const gw = new KeyGatewayService({
+    resolveKey: () => undefined,
+    inspectClient: async () => ({ version: '1.6.42', supportsEndpointOverrides: true }),
+    inspectIdeAuth: () => ({ signedIn: false }),
+    settings: { hasBackup: () => false } as unknown as ConstructorParameters<typeof KeyGatewayService>[0]['settings'],
+    usage: {} as unknown as ConstructorParameters<typeof KeyGatewayService>[0]['usage']
+  })
+  const status = await gw.status()
+  assert.equal(status.supported, true)
+  assert.equal(status.ideSignedIn, false)
 })

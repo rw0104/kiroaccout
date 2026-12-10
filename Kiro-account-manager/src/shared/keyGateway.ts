@@ -16,6 +16,8 @@ export interface KeyGatewayStatus {
   restartRequired: boolean
   configConflict: boolean
   restorePending: boolean
+  ideSignedIn?: boolean
+  ideAuthRegion?: string
 }
 export interface KeyGatewayUsagePoint {
   minute: number

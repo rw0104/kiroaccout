@@ -2,7 +2,7 @@
 
 本目录为 Electron 应用源码。使用说明见[项目首页](../README.md)，安装包见 [Releases](https://github.com/rw0104/kiroaccout/releases)。
 
-当前源码目标为 **1.12.3 · Windows / macOS / Linux**，发布状态与附件以 Releases 为准。账户绑定与轮换保护已做合成数据回归，双真实账户登录及刷新尚未完成验收。本次验收范围见发布说明。
+当前源码目标为 **1.12.4 · Windows / macOS / Linux**，发布状态与附件以 Releases 为准。账户绑定与轮换保护已做合成数据回归，双真实账户登录及刷新尚未完成验收。本次验收范围见发布说明。
 
 当前源码新增官方 Key 管理及反代上游、IDE Key 网关、额度历史、回收站、导出定制、刷新任务审计、支持短期令牌免登的私密门户浏览器（独立 GitHub 测试账号已实测通过，不传递 RefreshToken，令牌失效或不支持时自动回退正常登录）、客户端配置恢复、筛选/排序持久化、细粒度隐私遮罩及计划加密备份恢复，入口见[项目说明](../README.md#新增功能入口)。macOS/Linux打包版提供下载、SHA-256校验和明确确认后的安装；系统权限和重启仍待平台实机验收。
 
@@ -36,4 +36,4 @@
 
 页面提供运行状态、正常停止和重启。未保存编辑可能阻止关闭，不会自动强杀；移除配置保留资料。旧 RC 的 Windows 用户配置已停用，需移除后重建。系统网络、代理、证书、Windows 身份和 DPAPI 仍共享，不是安全沙箱。
 
-[1.12.3 说明](../docs/releases/v1.12.3.md) · [1.12.2 说明](../docs/releases/v1.12.2.md) · [1.12.0 说明](../docs/releases/v1.12.0.md) · [AGPL-3.0](../LICENSE) · [开源来源说明](../docs/NOTICE.md) · [English](README.md)
+[1.12.4 说明](../docs/releases/v1.12.4.md) · [1.12.3 说明](../docs/releases/v1.12.3.md) · [1.12.2 说明](../docs/releases/v1.12.2.md) · [1.12.0 说明](../docs/releases/v1.12.0.md) · [AGPL-3.0](../LICENSE) · [开源来源说明](../docs/NOTICE.md) · [English](README.md)

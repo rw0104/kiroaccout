@@ -73,10 +73,17 @@ export function KeyGatewayPanel(): React.JSX.Element {
   useEffect(() => {
     if (!status?.running) return
     const timer = setInterval(() => {
-      if (!document.hidden) void load().catch(() => {})
+      if (!document.hidden) {
+        void window.api.keyGateway
+          .statistics({ from: Date.now() - days * 86400000 })
+          .then((usage) => {
+            if (usage.success) setStats(usage.data)
+          })
+          .catch(() => {})
+      }
     }, 5000)
     return () => clearInterval(timer)
-  }, [status?.running, days, load])
+  }, [status?.running, days])
 
   const run = async (work: () => Promise<void>): Promise<void> => {
     if (busy) return
@@ -158,6 +165,15 @@ export function KeyGatewayPanel(): React.JSX.Element {
           )}
         </div>
 
+        {status?.ideSignedIn === false && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2 leading-relaxed">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>
+              检测到本机 Kiro IDE 当前未登录任何账号。桌面版 Kiro 1.6.42 须先登录任意账号（免费号或零额度号均可）才能进入主界面并由网关接管替换为官方 Key；若未登录，IDE 会停在 Sign in 页面。
+            </span>
+          </div>
+        )}
+
         {/* Key 与端口选择 */}
         <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <label className="sm:col-span-2 space-y-1.5">
@@ -229,17 +245,11 @@ export function KeyGatewayPanel(): React.JSX.Element {
               disabled={busy || !keyId || !status?.supported || status.restorePending}
               onClick={() =>
                 void run(async () => {
-                  if (
-                    !confirm(
-                      '启用网关将备份并修改默认Kiro的端点配置。请在启用后重启IDE，并保持管理器运行。继续？'
-                    )
-                  )
-                    return
                   setStatus(
                     unwrap(
                       await window.api.keyGateway.start({
                         keyId,
-                        ideRegion: region,
+                        ideRegion: status?.ideAuthRegion || region,
                         krsPort: Number(krsPort),
                         cpsPort: Number(cpsPort)
                       })

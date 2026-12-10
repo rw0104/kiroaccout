@@ -121,6 +121,7 @@ export function OfficialKeysPage(): React.JSX.Element {
   const [label, setLabel] = useState('Kiro Manager')
   const [batch, setBatch] = useState<OfficialKeyBatch | null>(null)
   const [testTarget, setTestTarget] = useState<{ id?: string; ids?: string[] } | null>(null)
+  const [gatewayConfirmKey, setGatewayConfirmKey] = useState<OfficialKeySummary | null>(null)
   const [modelsTarget, setModelsTarget] = useState<OfficialKeySummary | null>(null)
   const [keyModels, setKeyModels] = useState<AccountModelInfo[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
@@ -428,6 +429,39 @@ export function OfficialKeysPage(): React.JSX.Element {
     }
   }
 
+  // 确认并执行启动 Kiro IDE 官方 Key 网关（非阻塞弹窗调用，杜绝 native confirm 假死）
+  const confirmStartGateway = (key: OfficialKeySummary): void => {
+    void run(async () => {
+      if (!key.enabled) {
+        unwrap(await window.api.officialKeys.update(key.id, { enabled: true }))
+        await fetchList()
+      }
+      const latestGw = await window.api.keyGateway.status()
+      const status = latestGw.success ? latestGw.data : gatewayStatus
+      if (latestGw.success) setGatewayStatus(latestGw.data)
+      if (!status?.supported) {
+        throw new Error(
+          status?.reason ||
+            '当前 Kiro IDE 安装未通过网关兼容性核验，可先使用「用于反代」启动本地 API 反代服务。'
+        )
+      }
+      const started = await window.api.keyGateway.start({
+        keyId: key.id,
+        ideRegion: status.ideAuthRegion || status.ideRegion || key.region,
+        krsPort: 0,
+        cpsPort: 0
+      })
+      if (!started.success) throw new Error(started.error)
+      setGatewayStatus(started.data)
+      setGatewayConfirmKey(null)
+      setMessage(
+        started.data.ideSignedIn === false
+          ? `网关已启动（KRS :${started.data.krsPort} / CPS :${started.data.cpsPort}），但检测到本机 Kiro IDE 未登录账号；请先在「账户管理」切入或在 IDE 内登录任意账号后再重启 Kiro IDE。`
+          : `网关已启动（KRS :${started.data.krsPort} / CPS :${started.data.cpsPort}），请重启或重新加载 Kiro IDE 使端点生效。`
+      )
+    })
+  }
+
   // 一键将指定 Key 启动或热切换到 Kiro IDE 官方 Key 网关
   const startOrSwitchGateway = (key: OfficialKeySummary): void => {
     void run(async () => {
@@ -437,6 +471,7 @@ export function OfficialKeysPage(): React.JSX.Element {
       }
       const currentGw = await window.api.keyGateway.status()
       const status = currentGw.success ? currentGw.data : gatewayStatus
+      if (currentGw.success) setGatewayStatus(currentGw.data)
       if (status?.running) {
         if (status.keyId === key.id) {
           const stopped = await window.api.keyGateway.stop()
@@ -457,24 +492,7 @@ export function OfficialKeysPage(): React.JSX.Element {
             '当前 Kiro IDE 安装未通过网关兼容性核验，可先使用右侧「用于反代」启动本地 API 反代服务。'
         )
       }
-      if (
-        !confirm(
-          `启用 Kiro IDE 官方 Key 网关将备份并修改默认 Kiro 端点配置，指向「${key.name}」。启用后请重启 Kiro IDE，并保持管理器运行。继续？`
-        )
-      ) {
-        return
-      }
-      const started = await window.api.keyGateway.start({
-        keyId: key.id,
-        ideRegion: status.ideRegion || key.region,
-        krsPort: 0,
-        cpsPort: 0
-      })
-      if (!started.success) throw new Error(started.error)
-      setGatewayStatus(started.data)
-      setMessage(
-        `网关已启动（KRS :${started.data.krsPort} / CPS :${started.data.cpsPort}），请重启或重新加载 Kiro IDE 使端点生效。`
-      )
+      setGatewayConfirmKey(key)
     })
   }
 
@@ -1176,9 +1194,11 @@ export function OfficialKeysPage(): React.JSX.Element {
               </div>
               <p className="text-[11px] text-muted-foreground truncate tabular-nums">
                 {gatewayStatus?.running
-                  ? `${activeGatewayKey ? mask('nickname', activeGatewayKey.name) : '已选 Key'} · KRS :${gatewayStatus.krsPort} / CPS :${gatewayStatus.cpsPort}`
+                  ? `${activeGatewayKey ? mask('nickname', activeGatewayKey.name) : '已选 Key'} · KRS :${gatewayStatus.krsPort} / CPS :${gatewayStatus.cpsPort}${gatewayStatus.ideSignedIn === false ? ' · 本机 IDE 未登录账号' : ''}`
                   : gatewayStatus?.supported
-                    ? `Kiro ${gatewayStatus.clientVersion} 已核验，点击下方任意 Key 的「启动网关」即可启用`
+                    ? gatewayStatus.ideSignedIn === false
+                      ? `Kiro ${gatewayStatus.clientVersion} 已核验 · 需先在 IDE 登录任意账号（未登录会停在 Sign in）`
+                      : `Kiro ${gatewayStatus.clientVersion} 已核验 · IDE 已登录，点击下方「启动网关」即可接管`
                     : gatewayStatus?.reason || '正在检测 Kiro 客户端安装…'}
               </p>
             </div>
@@ -2195,6 +2215,124 @@ export function OfficialKeysPage(): React.JSX.Element {
             >
               保存更改
             </Button>
+          </div>
+        </Modal>
+      )}
+
+      {/* 启动 Kiro IDE 官方 Key 网关确认弹窗（非阻塞，明确说明桌面版前置条件） */}
+      {gatewayConfirmKey && (
+        <Modal
+          error={error}
+          title="启动 Kiro IDE 官方 Key 网关"
+          onClose={() => {
+            if (!busy) setGatewayConfirmKey(null)
+          }}
+        >
+          <div className="space-y-3 text-xs">
+            <div className="rounded-xl border border-border/60 bg-muted/35 p-3 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">目标官方 Key</span>
+                <span className="font-semibold text-foreground">
+                  {mask('nickname', gatewayConfirmKey.name)}（{gatewayConfirmKey.region}）
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">已核验客户端</span>
+                <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                  Kiro {gatewayStatus?.clientVersion || '1.6.42'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">本机 Kiro IDE 登录态</span>
+                <span
+                  className={cn(
+                    'font-medium',
+                    gatewayStatus?.ideSignedIn === false
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  )}
+                >
+                  {gatewayStatus?.ideSignedIn === false
+                    ? '未检测到本地登录凭证'
+                    : `已检测到登录凭证${gatewayStatus?.ideAuthRegion ? ` (${gatewayStatus.ideAuthRegion})` : ''}`}
+                </span>
+              </div>
+            </div>
+
+            {gatewayStatus?.ideSignedIn === false && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2 text-amber-800 dark:text-amber-200 leading-relaxed">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  重要说明：桌面版 Kiro IDE 不能仅靠官方 Key 跳过 Sign in 登录页
+                </p>
+                <p>
+                  Kiro 桌面端（1.6.42）官方仅在云端 Web 版开放 <code>KIRO_API_KEY</code>{' '}
+                  免登。本地网关的作用是在 Kiro IDE{' '}
+                  <strong>已登录任意账号（免费号或零额度号均可）</strong>
+                  后，将对话与模型请求重定向到本地并自动替换为当前官方 Key 凭据（消耗 Key 额度）。
+                </p>
+                <p>
+                  若你当前 Kiro IDE 停在 Sign in 页面，请先点下方「前往账户管理切号」（或在 IDE
+                  内登录任意账号），再重启 Kiro IDE；或者直接改用「用于反代」接入外部客户端（无需登录
+                  Kiro IDE）。
+                </p>
+              </div>
+            )}
+
+            <p className="text-muted-foreground leading-relaxed">
+              启用后将自动备份并更新默认 Kiro 的 <code>krsEndpoints</code> /{' '}
+              <code>cpsEndpoints</code> 设置。启用后请<strong>重启 Kiro IDE</strong>
+              ，并保持管理器运行；停止网关时会自动恢复原设置。
+            </p>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {gatewayStatus?.ideSignedIn === false && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      setGatewayConfirmKey(null)
+                      window.dispatchEvent(new CustomEvent('navigate-page', { detail: 'accounts' }))
+                    }}
+                  >
+                    前往账户管理切号
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    const target = gatewayConfirmKey
+                    setGatewayConfirmKey(null)
+                    startProxyWithKey(target)
+                  }}
+                >
+                  <Server className="h-3.5 w-3.5" />
+                  改用本地 API 反代
+                </Button>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setGatewayConfirmKey(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => confirmStartGateway(gatewayConfirmKey)}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  {gatewayStatus?.ideSignedIn === false ? '仍然启动网关' : '确认启动网关'}
+                </Button>
+              </div>
+            </div>
           </div>
         </Modal>
       )}

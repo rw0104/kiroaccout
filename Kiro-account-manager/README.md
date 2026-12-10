@@ -2,7 +2,7 @@
 
 Electron application source. See the [project README](../README.md), [stable download](https://github.com/rw0104/kiroaccout/releases/latest) and [all releases](https://github.com/rw0104/kiroaccout/releases).
 
-This source targets **1.12.3 · Windows / macOS / Linux**. Release availability and assets are listed in Releases. Account binding and rotation protection have synthetic-data regression coverage; login and refresh with two real bound accounts have not been validated. See the release notes for this version's validation scope.
+This source targets **1.12.4 · Windows / macOS / Linux**. Release availability and assets are listed in Releases. Account binding and rotation protection have synthetic-data regression coverage; login and refresh with two real bound accounts have not been validated. See the release notes for this version's validation scope.
 
 Current source also includes official Kiro API Key management and upstream routing, the IDE Key gateway, quota history, a recycle bin, configurable exports, refresh task history, a private portal browser with short-lived token session reuse (verified with an independent GitHub test account; never transfers refresh tokens and falls back to normal sign-in when expired or unsupported), client configuration and restore, filter/sort persistence, granular privacy masking, and scheduled encrypted backup/restore. See the [feature entry points](../README.md#新增功能入口). macOS/Linux packaged builds now offer download, SHA-256 verification and explicit in-app installation; actual installation, OS permissions and restart still require platform validation.
 
@@ -36,4 +36,4 @@ If missing or expired cache data or a changed IDE account prevents synchronizati
 
 The instance page provides observed state, graceful stop and restart. Unsaved changes can prevent closure; no automatic force kill is performed. Removing a configuration preserves profile files. Old RC Windows-user configurations are inactive and must be recreated. Network, proxy, certificates, the Windows identity and DPAPI remain shared; this is not a security sandbox. A separate install directory or ZIP does not isolate the account manager itself.
 
-[1.12.3 notes](../docs/releases/v1.12.3.md) · [1.12.2 notes](../docs/releases/v1.12.2.md) · [1.12.0 notes](../docs/releases/v1.12.0.md) · [AGPL-3.0](../LICENSE) · [Source attribution](../docs/NOTICE.md) · [中文](README_CN.md)
+[1.12.4 notes](../docs/releases/v1.12.4.md) · [1.12.3 notes](../docs/releases/v1.12.3.md) · [1.12.2 notes](../docs/releases/v1.12.2.md) · [1.12.0 notes](../docs/releases/v1.12.0.md) · [AGPL-3.0](../LICENSE) · [Source attribution](../docs/NOTICE.md) · [中文](README_CN.md)

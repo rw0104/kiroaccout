@@ -17,6 +17,8 @@ export interface GatewayClientInspection {
 export interface KeyGatewayDependencies {
   resolveKey(id: string): OfficialKeyUpstream | undefined
   inspectClient(): Promise<GatewayClientInspection>
+  /** 只读检查本机 Kiro IDE 是否已存在登录态（桌面版 1.6.42 须先登录任意账号，网关才能接管请求）。 */
+  inspectIdeAuth?(): Promise<{ signedIn: boolean; region?: string }> | { signedIn: boolean; region?: string }
   settings: GatewaySettingsManager
   usage: KeyGatewayUsageStore
   fetch?: typeof globalThis.fetch
@@ -174,6 +176,7 @@ export class KeyGatewayService {
   private keyId?: string
   private ideRegion?: string
   private inspection: GatewayClientInspection = { supportsEndpointOverrides: false }
+  private ideAuth?: { signedIn: boolean; region?: string }
   private guard?: ReturnType<typeof setInterval>
   private guardPending?: Promise<void>
   private conflict = false
@@ -212,6 +215,14 @@ export class KeyGatewayService {
       throw new Error('官方Key不存在或已停用。')
     return key
   }
+  private async refreshIdeAuth(): Promise<void> {
+    if (!this.deps.inspectIdeAuth) return
+    try {
+      this.ideAuth = await this.deps.inspectIdeAuth()
+    } catch {
+      /* 只读登录态检测失败不影响网关状态返回 */
+    }
+  }
   private snapshot(): KeyGatewayStatus {
     const krs = this.krs?.address(),
       cps = this.cps?.address()
@@ -229,11 +240,18 @@ export class KeyGatewayService {
       reason: this.reason ?? this.inspection.reason,
       restartRequired: this.restartRequired,
       configConflict: this.conflict,
-      restorePending: this.deps.settings.hasBackup()
+      restorePending: this.deps.settings.hasBackup(),
+      ...(this.ideAuth !== undefined
+        ? {
+            ideSignedIn: this.ideAuth.signedIn,
+            ...(this.ideAuth.region ? { ideAuthRegion: this.ideAuth.region } : {})
+          }
+        : {})
     }
   }
   async status(): Promise<KeyGatewayStatus> {
-    this.inspection = await this.deps.inspectClient()
+    const [inspection] = await Promise.all([this.deps.inspectClient(), this.refreshIdeAuth()])
+    this.inspection = inspection
     if (
       this.krs &&
       (!this.inspection.version ||

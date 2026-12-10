@@ -40,6 +40,7 @@ import { app, shell, BrowserWindow, WebContentsView, ipcMain, dialog, globalShor
 import { autoUpdater } from 'electron-updater'
 import * as machineIdModule from './machineId'
 import { join } from 'path'
+import { execFile } from 'node:child_process'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { writeFile, readFile } from 'fs/promises'
 import { encode, decode } from 'cbor-x'
@@ -3155,38 +3156,130 @@ app.whenReady().then(async () => {
   registerOfficialKeysIpc({ ipc: ipcMain, ready: initStore, service: officialKeysService,
     trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
   const gatewayStore = { get: (key: string) => store?.get(key), set: (key: string, value: unknown) => store!.set(key, value) }
+  let gatewayInspectInflight: Promise<Awaited<ReturnType<typeof inspectGatewayInstallation>>> | null = null
+  let gatewayInspectCached: { at: number; result: Awaited<ReturnType<typeof inspectGatewayInstallation>> } | null = null
+  const fastDiscoverWindowsKiroRoots = async (): Promise<string[]> => {
+    const roots: string[] = []
+    const seen = new Set<string>()
+    const addExe = (exePath?: string): void => {
+      if (!exePath || !/kiro\.exe$/i.test(exePath)) return
+      const root = join(exePath, '..', 'resources', 'app')
+      const key = root.toLowerCase()
+      if (!seen.has(key)) { seen.add(key); roots.push(root) }
+    }
+    const envRoots = [
+      process.env.LOCALAPPDATA,
+      process.env.ProgramFiles,
+      process.env['ProgramW6432'],
+      process.env['ProgramFiles(x86)']
+    ].filter((v): v is string => !!v)
+    const fastExes: string[] = []
+    for (const base of envRoots) {
+      fastExes.push(join(base, 'Programs', 'Kiro', 'Kiro.exe'))
+      fastExes.push(join(base, 'Kiro', 'Kiro.exe'))
+      fastExes.push(join(base, 'Programs', 'Amazon', 'Kiro', 'Kiro.exe'))
+      fastExes.push(join(base, 'Amazon', 'Kiro', 'Kiro.exe'))
+    }
+    for (const drive of ['C', 'D', 'E', 'F']) {
+      fastExes.push(`${drive}:\\Kiro\\Kiro.exe`)
+      fastExes.push(`${drive}:\\Program Files\\Kiro\\Kiro.exe`)
+    }
+    // 仅查询单键注册表（不递归 /s 扫全量 Uninstall），避免耗时阻塞
+    const regExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe')
+    const singleKeys = [
+      'HKCU\\Software\\Classes\\kiro\\shell\\open\\command',
+      'HKCR\\kiro\\shell\\open\\command',
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Kiro.exe',
+      'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Kiro.exe'
+    ]
+    await Promise.all(
+      singleKeys.map(
+        regKey =>
+          new Promise<void>(resolveReg => {
+            execFile(regExe, ['query', regKey, '/ve'], { windowsHide: true, timeout: 1500 }, (err, stdout) => {
+              if (!err && stdout) {
+                const match = String(stdout).match(/"([^"]+Kiro\.exe)"/i) ?? String(stdout).match(/([A-Za-z]:\\[^\r\n]+?Kiro\.exe)/i)
+                if (match?.[1]) addExe(match[1])
+              }
+              resolveReg()
+            })
+          })
+      )
+    )
+    for (const candidate of fastExes) addExe(candidate)
+    return roots
+  }
   keyGatewayService = new KeyGatewayService({
     resolveKey: id => officialKeysService?.upstream([id])[0],
+    inspectIdeAuth: async () => {
+      const token = await readKiroAuthTokenFile()
+      const signedIn = !!(token && (token.accessToken || token.refreshToken))
+      const region = typeof token?.region === 'string' && token.region ? token.region : undefined
+      return { signedIn, region }
+    },
     settings: new GatewaySettingsManager(resolveKiroSettingsPath(process.platform, os.homedir(), process.env), gatewayStore),
     usage: new KeyGatewayUsageStore(gatewayStore),
     fetch: (input, init) => fetchWithAppProxy(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init ?? {}),
     inspectClient: async () => {
-      const roots: string[] = []
-      const seen = new Set<string>()
-      const addRoot = (root: string): void => {
-        const key = process.platform === 'win32' ? root.toLowerCase() : root
-        if (!seen.has(key)) { seen.add(key); roots.push(root) }
+      if (gatewayInspectCached && Date.now() - gatewayInspectCached.at < 30000) {
+        return gatewayInspectCached.result
       }
-      if (process.platform === 'win32') {
-        const discovery = await kiroInstallationDiscovery.discover()
-        for (const candidate of discovery.candidates) {
-          addRoot(join(candidate.path, '..', 'resources', 'app'))
+      if (gatewayInspectInflight) return gatewayInspectInflight
+      gatewayInspectInflight = (async () => {
+        const roots: string[] = []
+        const seen = new Set<string>()
+        const addRoot = (root: string): void => {
+          const key = process.platform === 'win32' ? root.toLowerCase() : root
+          if (!seen.has(key)) { seen.add(key); roots.push(root) }
         }
-      } else if (process.platform === 'darwin') {
-        addRoot('/Applications/Kiro.app/Contents/Resources/app')
-        addRoot(join(os.homedir(), 'Applications/Kiro.app/Contents/Resources/app'))
-      } else {
-        addRoot('/usr/share/kiro/resources/app')
-        addRoot('/opt/Kiro/resources/app')
-        addRoot('/opt/kiro/resources/app')
-      }
-      let fallback: Awaited<ReturnType<typeof inspectGatewayInstallation>> | undefined
-      for (const root of roots) {
-        const result = await inspectGatewayInstallation(root)
-        if (result.supportsEndpointOverrides) return result
-        if (result.version && !fallback) fallback = result
-      }
-      return fallback ?? { supportsEndpointOverrides: false, reason: '未找到可核验的官方Kiro安装。' }
+        let fallback: Awaited<ReturnType<typeof inspectGatewayInstallation>> | undefined
+        const checkRoots = async (list: string[]): Promise<Awaited<ReturnType<typeof inspectGatewayInstallation>> | null> => {
+          for (const root of list) {
+            const result = await inspectGatewayInstallation(root)
+            if (result.supportsEndpointOverrides) return result
+            if (result.version && !fallback) fallback = result
+          }
+          return null
+        }
+        if (process.platform === 'win32') {
+          const fastRoots = await fastDiscoverWindowsKiroRoots()
+          const fastHit = await checkRoots(fastRoots)
+          if (fastHit) {
+            gatewayInspectCached = { at: Date.now(), result: fastHit }
+            return fastHit
+          }
+          // 快速路径未命中时才回退完整发现，并加 5 秒超时保护防止卡死主进程
+          try {
+            const discovery = await Promise.race([
+              kiroInstallationDiscovery.discover(),
+              new Promise<null>(resolveTimeout => setTimeout(() => resolveTimeout(null), 5000))
+            ])
+            if (discovery) {
+              for (const candidate of discovery.candidates) {
+                addRoot(join(candidate.path, '..', 'resources', 'app'))
+              }
+            }
+          } catch {
+            /* 忽略完整发现异常，回退默认提示 */
+          }
+        } else if (process.platform === 'darwin') {
+          addRoot('/Applications/Kiro.app/Contents/Resources/app')
+          addRoot(join(os.homedir(), 'Applications/Kiro.app/Contents/Resources/app'))
+        } else {
+          addRoot('/usr/share/kiro/resources/app')
+          addRoot('/opt/Kiro/resources/app')
+          addRoot('/opt/kiro/resources/app')
+        }
+        const deepHit = await checkRoots(roots)
+        const finalResult = deepHit ?? fallback ?? { supportsEndpointOverrides: false, reason: '未找到可核验的官方Kiro安装。' }
+        if (finalResult.supportsEndpointOverrides) {
+          gatewayInspectCached = { at: Date.now(), result: finalResult }
+        }
+        return finalResult
+      })().finally(() => {
+        gatewayInspectInflight = null
+      })
+      return gatewayInspectInflight
     }
   })
   registerKeyGatewayIpc({ ipc: ipcMain, ready: initStore, service: keyGatewayService,
