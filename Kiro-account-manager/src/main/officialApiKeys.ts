@@ -102,23 +102,23 @@ export async function officialKeyResult<T>(
   }
 }
 function summary(record: KeyRecord): OfficialKeySummary {
-  return clone({
+  return {
     id: record.id,
     name: record.name,
     prefix: record.prefix,
     region: record.region,
     enabled: record.enabled,
-    groupId: record.groupId,
-    note: record.note,
+    ...(record.groupId !== undefined ? { groupId: record.groupId } : {}),
+    ...(record.note !== undefined ? { note: record.note } : {}),
     createdAt: record.createdAt,
-    checkedAt: record.checkedAt,
+    ...(record.checkedAt !== undefined ? { checkedAt: record.checkedAt } : {}),
     status: record.status,
-    error: record.error,
-    usage: record.usage,
-    email: record.email,
-    userId: record.userId,
-    subscription: record.subscription
-  })
+    ...(record.error !== undefined ? { error: record.error } : {}),
+    ...(record.usage !== undefined ? { usage: clone(record.usage) } : {}),
+    ...(record.email !== undefined ? { email: record.email } : {}),
+    ...(record.userId !== undefined ? { userId: record.userId } : {}),
+    ...(record.subscription !== undefined ? { subscription: record.subscription } : {})
+  }
 }
 function remoteKey(value: unknown): RemoteOfficialKey {
   if (

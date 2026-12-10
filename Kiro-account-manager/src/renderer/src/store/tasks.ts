@@ -74,6 +74,7 @@ interface TasksActions {
     failedCount?: number
   }) => string
   updateTask: (id: string, updates: Partial<TaskEntry>) => void
+  upsertTasksBatch: (entries: Array<Omit<TaskEntry, 'updatedAt'> & { updatedAt?: number }>) => void
   completeTask: (id: string, summary?: { successCount?: number; failedCount?: number; error?: string }) => void
   failTask: (id: string, error: string) => void
   cancelTask: (id: string) => void
@@ -88,13 +89,17 @@ type TasksStore = TasksState & TasksActions
 
 // C7: 持久化键
 const STORAGE_KEY = 'kiro-task-history'
-const MAX_PERSISTED = 200  // 最多持久化最近 200 条已完成任务
+const MAX_PERSISTED = 200  // 最多保留最近 200 条已完成任务（抽屉通过虚拟列表渲染保持低内存）
+
+function isActiveStatus(status: TaskStatus): boolean {
+  return status === 'running' || status === 'paused'
+}
 
 function retainTaskHistory(tasks: Map<string, TaskEntry>): Map<string, TaskEntry> {
   const active = new Map<string, TaskEntry>()
   const finished: TaskEntry[] = []
   for (const task of tasks.values()) {
-    if (task.status === 'running' || task.status === 'paused') active.set(task.id, task)
+    if (isActiveStatus(task.status)) active.set(task.id, task)
     else {
       // Terminal controls must not keep the registration page/Fiber reachable.
       const { onCancel, onPause, onResume, ...entry } = task
@@ -102,9 +107,12 @@ function retainTaskHistory(tasks: Map<string, TaskEntry>): Map<string, TaskEntry
       finished.push(entry)
     }
   }
-  // Reverse provides newest insertion first when several completions share a millisecond.
-  finished.reverse().sort((a, b) => b.updatedAt - a.updatedAt)
-  for (const task of finished.slice(0, MAX_PERSISTED)) active.set(task.id, task)
+  if (finished.length > MAX_PERSISTED) {
+    // Reverse provides newest insertion first when several completions share a millisecond.
+    finished.reverse().sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+  const kept = finished.length > MAX_PERSISTED ? finished.slice(0, MAX_PERSISTED) : finished
+  for (const task of kept) active.set(task.id, task)
   // Preserve the original insertion order for the next tie-break. Returning the
   // sorted history would reverse equal timestamps again on every state update.
   const retained = new Map<string, TaskEntry>()
@@ -115,11 +123,11 @@ function retainTaskHistory(tasks: Map<string, TaskEntry>): Map<string, TaskEntry
   return retained
 }
 
-/** 持久化任务（仅完成的任务，运行中任务不存） */
+/** 持久化任务（仅完成的本地任务；refresh:* 由主进程权威保存，避免重复写入 localStorage） */
 function persistTasks(tasks: Map<string, TaskEntry>): void {
   try {
     const finished = Array.from(tasks.values())
-      .filter((t) => t.status !== 'running' && t.status !== 'paused')
+      .filter((t) => !isActiveStatus(t.status) && !t.id.startsWith('refresh:'))
       .sort((a, b) => (b.updatedAt - a.updatedAt))
       .slice(0, MAX_PERSISTED)
       // 不持久化回调（函数无法序列化）
@@ -138,8 +146,9 @@ function loadPersistedTasks(): Map<string, TaskEntry> {
     const arr = JSON.parse(raw) as TaskEntry[]
     const map = new Map<string, TaskEntry>()
     for (const t of arr) {
+      if (!t || typeof t.id !== 'string' || t.id.startsWith('refresh:')) continue
       // 启动时强制把"运行中"标记为"取消"（应用重启时已运行任务必然中断）
-      const status: TaskStatus = (t.status === 'running' || t.status === 'paused') ? 'cancelled' : t.status
+      const status: TaskStatus = isActiveStatus(t.status) ? 'cancelled' : t.status
       map.set(t.id, { ...t, status })
     }
     return retainTaskHistory(map)
@@ -184,11 +193,43 @@ export const useTaskStore = create<TasksStore>()((set, get) => ({
 
   updateTask: (id, updates) => {
     set((state) => {
-      const next = new Map(state.tasks)
-      const existing = next.get(id)
+      const existing = state.tasks.get(id)
       if (!existing) return state
-      next.set(id, { ...existing, ...updates, updatedAt: Date.now() })
-      return { tasks: retainTaskHistory(next) }
+      const merged: TaskEntry = { ...existing, ...updates, updatedAt: Date.now() }
+      const next = new Map(state.tasks)
+      if (!isActiveStatus(merged.status)) {
+        const { onCancel, onPause, onResume, ...clean } = merged
+        void onCancel; void onPause; void onResume
+        next.set(id, clean)
+        // 仅在刚进入终态且总数可能超限时才执行裁剪
+        return { tasks: next.size > MAX_PERSISTED ? retainTaskHistory(next) : next }
+      }
+      next.set(id, merged)
+      return { tasks: next }
+    })
+  },
+
+  upsertTasksBatch: (entries) => {
+    if (entries.length === 0) return
+    set((state) => {
+      const next = new Map(state.tasks)
+      const now = Date.now()
+      let needsPrune = false
+      for (const item of entries) {
+        const existing = next.get(item.id)
+        const merged: TaskEntry = existing
+          ? { ...existing, ...item, updatedAt: item.updatedAt ?? now }
+          : { ...item, updatedAt: item.updatedAt ?? now }
+        if (!isActiveStatus(merged.status)) {
+          const { onCancel, onPause, onResume, ...clean } = merged
+          void onCancel; void onPause; void onResume
+          next.set(item.id, clean)
+          needsPrune = true
+        } else {
+          next.set(item.id, merged)
+        }
+      }
+      return { tasks: needsPrune && next.size > MAX_PERSISTED ? retainTaskHistory(next) : next }
     })
   },
 

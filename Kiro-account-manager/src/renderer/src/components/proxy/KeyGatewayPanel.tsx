@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Play, Square, RefreshCw, Server } from 'lucide-react'
-import { Button } from '../ui/button'
+import { Play, Square, RefreshCw, Server, Activity, CheckCircle2, AlertTriangle, Trash2 } from 'lucide-react'
+import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Badge } from '../ui'
 import { useAccountsStore } from '../../store/accounts'
 import { maskAccountField, normalizeAccountPrivacy } from '../../../../shared/accountPrivacy'
 import type { OfficialKeySummary } from '../../../../shared/officialApiKeys'
@@ -9,10 +9,13 @@ import type {
   KeyGatewayStatistics,
   KeyGatewayResult
 } from '../../../../shared/keyGateway'
+import { cn } from '@/lib/utils'
+
 function unwrap<T>(result: KeyGatewayResult<T>): T {
   if (!result.success) throw new Error(result.error)
   return result.data
 }
+
 export function KeyGatewayPanel(): React.JSX.Element {
   const privacy = useAccountsStore((state) => state.privacyMode)
   const [privacyFields] = useState(() => {
@@ -34,6 +37,7 @@ export function KeyGatewayPanel(): React.JSX.Element {
   const [days, setDays] = useState(1)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+
   const load = useCallback(async (): Promise<void> => {
     const [current, library, usage] = await Promise.all([
       window.api.keyGateway.status(),
@@ -44,10 +48,18 @@ export function KeyGatewayPanel(): React.JSX.Element {
     setStatus(state)
     if (state.keyId) setKeyId(state.keyId)
     if (state.ideRegion) setRegion(state.ideRegion)
-    if (library.success) setKeys(library.data.keys.filter((key) => key.enabled))
-    else throw new Error(library.error)
+    if (library.success) {
+      const enabled = library.data.keys.filter((key) => key.enabled)
+      setKeys(enabled)
+      if (!state.keyId && enabled.length > 0) {
+        setKeyId((prev) => (prev && enabled.some((k) => k.id === prev) ? prev : enabled[0].id))
+      }
+    } else {
+      throw new Error(library.error)
+    }
     setStats(unwrap(usage))
   }, [days])
+
   useEffect(() => {
     let active = true
     void load().catch((e) => {
@@ -57,13 +69,15 @@ export function KeyGatewayPanel(): React.JSX.Element {
       active = false
     }
   }, [days, load])
+
   useEffect(() => {
     if (!status?.running) return
     const timer = setInterval(() => {
-      void load().catch(() => {})
+      if (!document.hidden) void load().catch(() => {})
     }, 5000)
     return () => clearInterval(timer)
   }, [status?.running, days, load])
+
   const run = async (work: () => Promise<void>): Promise<void> => {
     if (busy) return
     setBusy(true)
@@ -77,245 +91,331 @@ export function KeyGatewayPanel(): React.JSX.Element {
       setBusy(false)
     }
   }
-  const points = stats?.points.slice(-60) ?? [],
-    maximum = Math.max(1, ...points.map((point) => point.requests))
+
+  const points = stats?.points.slice(-60) ?? []
+  const maximum = Math.max(1, ...points.map((point) => point.requests))
+
   return (
-    <section className="border rounded-xl p-4 space-y-3">
-      <header className="flex justify-between items-center">
-        <h3 className="font-medium flex gap-2 items-center">
-          <Server className="h-4 w-4" />
-          Kiro IDE 官方 Key 网关
-        </h3>
-        <Button variant="ghost" size="sm" disabled={busy} onClick={() => void run(async () => {})}>
-          <RefreshCw className="h-4 w-4 mr-1" />
-          检测
-        </Button>
-      </header>
-      <p className="text-xs text-muted-foreground">
-        将所选IDE区域的KRS/CPS端点指向本机网关，使用独立官方Key。首次启用或恢复后需重新加载/重启IDE；运行中切Key无需改端点。
-      </p>
-      <div className="flex flex-wrap gap-3 text-sm items-center">
-        <span>Kiro {status?.clientVersion || '未检测'}</span>
-        <span>
-          {status?.running ? `运行中 · KRS ${status.krsPort} / CPS ${status.cpsPort}` : '已停止'}
-        </span>
-        <span>{status?.supported ? '端点已核验' : '当前版本未核验'}</span>
-      </div>
-      <label className="flex gap-2 text-sm items-center">
-        官方Key
-        <select
-          className="border rounded bg-background p-1 flex-1"
-          aria-label="网关官方Key"
-          disabled={busy}
-          value={keyId}
-          onChange={(e) => setKeyId(e.target.value)}
-        >
-          <option value="">请选择</option>
-          {keys.map((key) => (
-            <option key={key.id} value={key.id}>
-              {maskAccountField('nickname', key.name, privacy, privacyFields)} ·{' '}
-              {maskAccountField('apiKey', key.prefix, privacy, privacyFields)}… · {key.region}
-            </option>
-          ))}
-        </select>
-      </label>
-      <div className="flex flex-wrap gap-3 text-xs">
-        <label className="flex gap-2 items-center">
-          IDE区域
-          <input
-            className="border rounded bg-background p-1 w-32"
-            aria-label="IDE区域"
-            disabled={busy || status?.running}
-            value={region}
-            onChange={(e) => setRegion(e.target.value)}
-          />
-        </label>
-        <label className="flex gap-2 items-center">
-          KRS端口
-          <input
-            className="border rounded bg-background p-1 w-20"
-            aria-label="KRS端口"
-            type="number"
-            min={0}
-            max={65535}
-            disabled={busy || status?.running}
-            value={krsPort}
-            onChange={(e) => setKrsPort(e.target.value)}
-          />
-        </label>
-        <label className="flex gap-2 items-center">
-          CPS端口
-          <input
-            className="border rounded bg-background p-1 w-20"
-            aria-label="CPS端口"
-            type="number"
-            min={0}
-            max={65535}
-            disabled={busy || status?.running}
-            value={cpsPort}
-            onChange={(e) => setCpsPort(e.target.value)}
-          />
-        </label>
-        <span className="text-muted-foreground">端口0表示自动分配。IDE区域与Key区域可以不同。</span>
-      </div>
-      <div className="flex gap-2">
-        {!status?.running ? (
-          <Button
-            size="sm"
-            disabled={busy || !keyId || !status?.supported || status.restorePending}
-            onClick={() =>
-              void run(async () => {
-                if (
-                  !confirm(
-                    '启用网关将备份并修改默认Kiro的端点配置。请在启用后重启IDE，并保持管理器运行。继续？'
-                  )
-                )
-                  return
-                setStatus(
-                  unwrap(
-                    await window.api.keyGateway.start({
-                      keyId,
-                      ideRegion: region,
-                      krsPort: Number(krsPort),
-                      cpsPort: Number(cpsPort)
-                    })
-                  )
-                )
-              })
-            }
-          >
-            <Play className="h-4 w-4 mr-1" />
-            启用网关
-          </Button>
-        ) : (
-          <Button
-            size="sm"
-            disabled={busy || !keyId}
-            onClick={() =>
-              void run(async () => {
-                setStatus(unwrap(await window.api.keyGateway.selectKey(keyId)))
-              })
-            }
-          >
-            切换Key
-          </Button>
-        )}
-        {(status?.running || status?.restorePending) && (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                setStatus(unwrap(await window.api.keyGateway.stop()))
-              })
-            }
-          >
-            <Square className="h-4 w-4 mr-1" />
-            停止并恢复
-          </Button>
-        )}
-      </div>
-      {status?.restartRequired && (
-        <p className="text-xs text-muted-foreground">端点配置已变化，请重启Kiro IDE以加载配置。</p>
-      )}
-      {(error || status?.reason) && (
-        <p role="alert" className="text-sm text-destructive">
-          {error || status?.reason}
-        </p>
-      )}
-      <div className="border-t pt-3 space-y-2">
-        <div className="flex items-center justify-between">
-          <h4 className="text-sm">网关调用统计</h4>
-          <select
-            className="border rounded bg-background p-1 text-xs"
-            aria-label="统计范围"
-            value={days}
-            onChange={(e) => setDays(Number(e.target.value))}
-          >
-            <option value={1}>最近1天</option>
-            <option value={7}>最近7天</option>
-            <option value={30}>最近30天</option>
-          </select>
-        </div>
-        <div className="grid grid-cols-3 gap-2 text-xs">
-          <span>请求 {stats?.requests ?? 0}</span>
-          <span>
-            成功率{' '}
-            {stats?.requests ? `${((stats.successes / stats.requests) * 100).toFixed(1)}%` : '—'}
-          </span>
-          <span>RPM {stats?.rpm ?? 0}</span>
-          <span>对话 {stats?.conversations ?? 0}</span>
-          <span>辅助 {stats?.auxiliary ?? 0}</span>
-          <span>官方积分 {stats?.credits.toFixed(4) ?? '0'}</span>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          积分仅累计服务端计量事件；{stats?.metered ?? 0} 次请求返回计量数据，其余请求不推算积分。
-        </p>
-        {!!points.length && (
-          <svg viewBox="0 0 600 80" className="w-full h-20" role="img" aria-label="最近分钟请求数">
-            <title>最近分钟请求数</title>
-            {points.map((point, index) => (
-              <rect
-                key={`${point.minute}-${point.keyId}`}
-                x={(index * 600) / points.length + 1}
-                y={78 - (point.requests / maximum) * 72}
-                width={Math.max(1, 600 / points.length - 2)}
-                height={(point.requests / maximum) * 72}
-                className="fill-primary"
-              >
-                <title>
-                  {date(point.minute)} · {point.requests} 次
-                </title>
-              </rect>
-            ))}
-          </svg>
-        )}
-        <details className="text-xs">
-          <summary className="cursor-pointer">分钟明细</summary>
-          <div className="max-h-36 overflow-auto">
-            <table className="w-full text-left">
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>请求</th>
-                  <th>成功</th>
-                  <th>积分</th>
-                </tr>
-              </thead>
-              <tbody>
-                {points
-                  .slice()
-                  .reverse()
-                  .map((point) => (
-                    <tr key={`${point.minute}-${point.keyId}`}>
-                      <td>{date(point.minute)}</td>
-                      <td>{point.requests}</td>
-                      <td>{point.successes}</td>
-                      <td>{point.credits.toFixed(4)}</td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
+    <Card className="hover-lift">
+      <CardHeader className="pb-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="p-2 rounded-xl bg-primary/10 text-primary">
+              <Server className="h-4 w-4" />
+            </div>
+            <div>
+              <CardTitle className="text-base flex items-center gap-2">
+                Kiro IDE 官方 Key 网关
+                <Badge
+                  variant={status?.running ? 'default' : 'secondary'}
+                  className={cn(
+                    'text-[10px] h-5 px-2',
+                    status?.running
+                      ? 'bg-emerald-500 text-white border-0'
+                      : 'bg-muted text-muted-foreground'
+                  )}
+                >
+                  {status?.running ? '运行中' : '已停止'}
+                </Badge>
+              </CardTitle>
+              <CardDescription className="text-xs">
+                将本机 Kiro IDE 的 KRS/CPS 端点路由到本地官方 Key 网关；运行中切换 Key 无需重启 IDE
+              </CardDescription>
+            </div>
           </div>
-        </details>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              if (confirm('清空网关调用统计？'))
-                unwrap(await window.api.keyGateway.clearStatistics())
-            })
-          }
-        >
-          清空统计
-        </Button>
-      </div>
-    </section>
+          <Button variant="ghost" size="sm" disabled={busy} onClick={() => void run(async () => {})}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            检测环境
+          </Button>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-4">
+        {/* 状态摘要条 */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-muted/70 text-foreground">
+            Kiro {status?.clientVersion || '未检测'}
+          </span>
+          <span
+            className={cn(
+              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-medium',
+              status?.supported
+                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+            )}
+          >
+            {status?.supported ? (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5" />
+            )}
+            {status?.supported ? '端点兼容性已核验' : '当前版本未核验'}
+          </span>
+          {status?.running && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/10 text-primary font-mono tabular-nums">
+              KRS :{status.krsPort} · CPS :{status.cpsPort}
+            </span>
+          )}
+        </div>
+
+        {/* Key 与端口选择 */}
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <label className="sm:col-span-2 space-y-1.5">
+            <span className="text-muted-foreground font-medium">选择官方 Key</span>
+            <select
+              className="w-full h-9 border border-input rounded-xl bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+              aria-label="网关官方Key"
+              disabled={busy}
+              value={keyId}
+              onChange={(e) => setKeyId(e.target.value)}
+            >
+              <option value="">请选择官方 Key</option>
+              {keys.map((key) => (
+                <option key={key.id} value={key.id}>
+                  {maskAccountField('nickname', key.name, privacy, privacyFields)} ·{' '}
+                  {maskAccountField('apiKey', key.prefix, privacy, privacyFields)}… · {key.region}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1.5">
+            <span className="text-muted-foreground font-medium">IDE 区域</span>
+            <input
+              className="w-full h-9 border border-input rounded-xl bg-background px-3 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+              aria-label="IDE区域"
+              disabled={busy || status?.running}
+              value={region}
+              onChange={(e) => setRegion(e.target.value)}
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="space-y-1.5">
+              <span className="text-muted-foreground font-medium">KRS 端口</span>
+              <input
+                className="w-full h-9 border border-input rounded-xl bg-background px-2.5 text-sm text-foreground tabular-nums"
+                aria-label="KRS端口"
+                type="number"
+                min={0}
+                max={65535}
+                disabled={busy || status?.running}
+                value={krsPort}
+                onChange={(e) => setKrsPort(e.target.value)}
+              />
+            </label>
+            <label className="space-y-1.5">
+              <span className="text-muted-foreground font-medium">CPS 端口</span>
+              <input
+                className="w-full h-9 border border-input rounded-xl bg-background px-2.5 text-sm text-foreground tabular-nums"
+                aria-label="CPS端口"
+                type="number"
+                min={0}
+                max={65535}
+                disabled={busy || status?.running}
+                value={cpsPort}
+                onChange={(e) => setCpsPort(e.target.value)}
+              />
+            </label>
+          </div>
+        </div>
+
+        {/* 操作栏 */}
+        <div className="flex flex-wrap items-center gap-2">
+          {!status?.running ? (
+            <Button
+              size="sm"
+              disabled={busy || !keyId || !status?.supported || status.restorePending}
+              onClick={() =>
+                void run(async () => {
+                  if (
+                    !confirm(
+                      '启用网关将备份并修改默认Kiro的端点配置。请在启用后重启IDE，并保持管理器运行。继续？'
+                    )
+                  )
+                    return
+                  setStatus(
+                    unwrap(
+                      await window.api.keyGateway.start({
+                        keyId,
+                        ideRegion: region,
+                        krsPort: Number(krsPort),
+                        cpsPort: Number(cpsPort)
+                      })
+                    )
+                  )
+                })
+              }
+            >
+              <Play className="h-3.5 w-3.5" />
+              启动网关
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              disabled={busy || !keyId}
+              onClick={() =>
+                void run(async () => {
+                  setStatus(unwrap(await window.api.keyGateway.selectKey(keyId)))
+                })
+              }
+            >
+              热切换 Key
+            </Button>
+          )}
+          {(status?.running || status?.restorePending) && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  setStatus(unwrap(await window.api.keyGateway.stop()))
+                })
+              }
+            >
+              <Square className="h-3.5 w-3.5" />
+              停止并恢复配置
+            </Button>
+          )}
+          <span className="text-[11px] text-muted-foreground ml-auto">
+            端口 0 表示自动分配；IDE 区域与 Key 区域可以不同。
+          </span>
+        </div>
+
+        {status?.restartRequired && (
+          <p className="text-xs text-primary bg-primary/8 rounded-xl px-3 py-2">
+            端点配置已更新，请重新加载或重启 Kiro IDE 以生效。
+          </p>
+        )}
+
+        {(error || status?.reason) && (
+          <p role="alert" className="text-xs text-destructive bg-destructive/10 rounded-xl px-3 py-2">
+            {error || status?.reason}
+          </p>
+        )}
+
+        {/* 统计区块 */}
+        <div className="border-t border-border/60 pt-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold flex items-center gap-1.5 text-foreground">
+              <Activity className="h-3.5 w-3.5 text-primary" />
+              网关调用统计
+            </h4>
+            <div className="flex items-center gap-2">
+              <select
+                className="border border-input rounded-lg bg-background px-2 py-1 text-xs"
+                aria-label="统计范围"
+                value={days}
+                onChange={(e) => setDays(Number(e.target.value))}
+              >
+                <option value={1}>最近 1 天</option>
+                <option value={7}>最近 7 天</option>
+                <option value={30}>最近 30 天</option>
+              </select>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-muted-foreground"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    if (confirm('清空网关调用统计？'))
+                      unwrap(await window.api.keyGateway.clearStatistics())
+                  })
+                }
+              >
+                <Trash2 className="h-3 w-3" />
+                清空
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-xs">
+            {[
+              { label: '请求', value: String(stats?.requests ?? 0) },
+              {
+                label: '成功率',
+                value: stats?.requests
+                  ? `${((stats.successes / stats.requests) * 100).toFixed(1)}%`
+                  : '—'
+              },
+              { label: 'RPM', value: String(stats?.rpm ?? 0) },
+              { label: '对话', value: String(stats?.conversations ?? 0) },
+              { label: '辅助', value: String(stats?.auxiliary ?? 0) },
+              { label: '官方积分', value: stats?.credits.toFixed(4) ?? '0' }
+            ].map((metric) => (
+              <div
+                key={metric.label}
+                className="rounded-xl bg-muted/40 border border-border/40 px-2.5 py-2"
+              >
+                <div className="text-[10px] text-muted-foreground">{metric.label}</div>
+                <div className="text-sm font-semibold tabular-nums mt-0.5">{metric.value}</div>
+              </div>
+            ))}
+          </div>
+
+          <p className="text-[11px] text-muted-foreground">
+            积分仅累计服务端计量事件；{stats?.metered ?? 0} 次请求返回计量数据，其余请求不推算积分。
+          </p>
+
+          {!!points.length && (
+            <svg viewBox="0 0 600 80" className="w-full h-16" role="img" aria-label="最近分钟请求数">
+              <title>最近分钟请求数</title>
+              {points.map((point, index) => (
+                <rect
+                  key={`${point.minute}-${point.keyId}`}
+                  rx={2}
+                  x={(index * 600) / points.length + 1}
+                  y={78 - (point.requests / maximum) * 70}
+                  width={Math.max(2, 600 / points.length - 2)}
+                  height={Math.max(2, (point.requests / maximum) * 70)}
+                  className="fill-primary/80"
+                >
+                  <title>
+                    {date(point.minute)} · {point.requests} 次
+                  </title>
+                </rect>
+              ))}
+            </svg>
+          )}
+
+          {!!points.length && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                分钟明细 ({points.length})
+              </summary>
+              <div className="max-h-36 overflow-auto mt-2 rounded-xl border border-border/60">
+                <table className="w-full text-left text-[11px] tabular-nums">
+                  <thead className="bg-muted/50 sticky top-0">
+                    <tr>
+                      <th className="p-2">时间</th>
+                      <th className="p-2">请求</th>
+                      <th className="p-2">成功</th>
+                      <th className="p-2">积分</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/40">
+                    {points
+                      .slice()
+                      .reverse()
+                      .map((point) => (
+                        <tr key={`${point.minute}-${point.keyId}`}>
+                          <td className="p-2">{date(point.minute)}</td>
+                          <td className="p-2">{point.requests}</td>
+                          <td className="p-2">{point.successes}</td>
+                          <td className="p-2">{point.credits.toFixed(4)}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
+        </div>
+      </CardContent>
+    </Card>
   )
 }
+
 function date(value: number): string {
   return new Date(value).toLocaleString()
 }

@@ -60,9 +60,7 @@ export class OfficialKeyRefreshController {
     const summaries = this.deps.tasks.list({ kind: 'official-key-check' })
     const latest = summaries.find((task) => task.id === this.lastTaskId) ?? summaries[0]
     const active = this.active
-      ? this.deps.tasks
-          .list({ kind: 'official-key-check' })
-          .find((task) => task.id === this.active!.id)
+      ? summaries.find((task) => task.id === this.active!.id)
       : undefined
     return { settings: this.settings(), nextRunAt: this.nextRunAt, active, latest }
   }

@@ -143,16 +143,24 @@ function RefreshTasksDialog({
   }, [selectedId, active, selected?.status, isEn])
 
   useEffect(() => {
-    const timer = setInterval(() => setClock(Date.now()), 1000)
     const keydown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') onClose()
     }
     document.addEventListener('keydown', keydown)
     return () => {
-      clearInterval(timer)
       document.removeEventListener('keydown', keydown)
     }
   }, [onClose])
+
+  const waitingUntil = selected?.waitingUntil
+  useEffect(() => {
+    if (!waitingUntil) return
+    setClock(Date.now())
+    const timer = setInterval(() => {
+      if (!document.hidden) setClock(Date.now())
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [waitingUntil])
 
   async function exportSelected(): Promise<void> {
     setBusy(true)

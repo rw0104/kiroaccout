@@ -13,6 +13,7 @@ import { BackupPlanService } from './backupPlan'
 import { ScheduledBackupRestoreService, SCHEDULED_RESTORE_KEYS } from './scheduledBackupRestore'
 import { registerScheduledBackupRestoreIpc } from './ipc/scheduledBackupRestore'
 import { OfficialKeysService, OfficialKeyError } from './officialApiKeys'
+import { sourceAllowsAccount } from './proxy/officialKeyPool'
 import { ManagedShutdownGate, ManagedShutdownCancelled, ManagedShutdownBusy } from './managedShutdown'
 import { OfficialKeyRefreshController, registerOfficialKeyRefreshIpc } from './officialKeyRefresh'
 import { registerOfficialKeysIpc } from './ipc/officialApiKeys'
@@ -3158,13 +3159,31 @@ app.whenReady().then(async () => {
     fetch: (input, init) => fetchWithAppProxy(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, init ?? {}),
     inspectClient: async () => {
       const roots: string[] = []
+      const seen = new Set<string>()
+      const addRoot = (root: string): void => {
+        const key = process.platform === 'win32' ? root.toLowerCase() : root
+        if (!seen.has(key)) { seen.add(key); roots.push(root) }
+      }
       if (process.platform === 'win32') {
         const discovery = await kiroInstallationDiscovery.discover()
-        if (discovery.candidates[0]) roots.push(join(discovery.candidates[0].path, '..', 'resources', 'app'))
-      } else if (process.platform === 'darwin') roots.push('/Applications/Kiro.app/Contents/Resources/app', join(os.homedir(), 'Applications/Kiro.app/Contents/Resources/app'))
-      else roots.push('/usr/share/kiro/resources/app', '/opt/Kiro/resources/app', '/opt/kiro/resources/app')
-      for (const root of roots) { const result = await inspectGatewayInstallation(root); if (result.version) return result }
-      return { supportsEndpointOverrides: false, reason: '未找到可核验的官方Kiro安装。' }
+        for (const candidate of discovery.candidates) {
+          addRoot(join(candidate.path, '..', 'resources', 'app'))
+        }
+      } else if (process.platform === 'darwin') {
+        addRoot('/Applications/Kiro.app/Contents/Resources/app')
+        addRoot(join(os.homedir(), 'Applications/Kiro.app/Contents/Resources/app'))
+      } else {
+        addRoot('/usr/share/kiro/resources/app')
+        addRoot('/opt/Kiro/resources/app')
+        addRoot('/opt/kiro/resources/app')
+      }
+      let fallback: Awaited<ReturnType<typeof inspectGatewayInstallation>> | undefined
+      for (const root of roots) {
+        const result = await inspectGatewayInstallation(root)
+        if (result.supportsEndpointOverrides) return result
+        if (result.version && !fallback) fallback = result
+      }
+      return fallback ?? { supportsEndpointOverrides: false, reason: '未找到可核验的官方Kiro安装。' }
     }
   })
   registerKeyGatewayIpc({ ipc: ipcMain, ready: initStore, service: keyGatewayService,
@@ -5929,6 +5948,7 @@ app.whenReady().then(async () => {
       if (config) {
         server.updateConfig(config)
       }
+      server.synchronizeOfficialKeys()
       await server.start()
       // 更新托盘菜单状态
       updateTrayMenu()
@@ -6344,11 +6364,15 @@ app.whenReady().then(async () => {
       const server = initProxyServer()
       const pool = server.getAccountPool()
       for (const account of accounts) assertManagedAccountNotTrashed({ accountId: account.id, ...account })
-      pool.clear()
+      // 仅替换 OAuth 账号，保留已同步的官方 API Key 运行态与冷却信息
+      for (const existing of pool.getAllAccounts()) {
+        if (existing.authMethod !== 'api_key') pool.removeAccount(existing.id)
+      }
       for (const account of accounts) {
         if (instanceAccountOwnership.isBound({ accountId: account.id, ...account })) continue
         pool.addAccount(account)
       }
+      server.synchronizeOfficialKeys()
       return { success: true, accountCount: pool.size }
     } catch (error) {
       console.error('[ProxyServer] Sync accounts failed:', error)
@@ -6361,11 +6385,15 @@ app.whenReady().then(async () => {
     if (!proxyServer) {
       return { accounts: [], availableCount: 0 }
     }
+    proxyServer.synchronizeOfficialKeys()
     const pool = proxyServer.getAccountPool()
+    const config = proxyServer.getConfig()
+    const all = pool.getAllAccounts().filter(account => sourceAllowsAccount(config, account))
+    const availableCount = all.filter(account => account.isAvailable !== false && !pool.isSuspended(account) && !pool.isQuotaExhausted(account)).length
     return {
-      accounts: pool.getAllAccounts().map(account => account.authMethod === 'api_key'
+      accounts: all.map(account => account.authMethod === 'api_key'
         ? { ...account, accessToken: '', refreshToken: undefined, clientId: undefined, clientSecret: undefined } : account),
-      availableCount: pool.availableCount
+      availableCount
     }
   })
 

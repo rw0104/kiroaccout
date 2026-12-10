@@ -1,24 +1,41 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   KeyRound,
   Plus,
   RefreshCw,
   Copy,
+  Check,
   Download,
   Trash2,
   Play,
   Square,
   X,
-  FolderPlus
+  FolderPlus,
+  Power,
+  Server,
+  Radio,
+  SlidersHorizontal,
+  LayoutGrid,
+  LayoutList,
+  Rows3,
+  History,
+  Pencil,
+  Shield,
+  Clock,
+  ExternalLink,
+  AlertCircle,
+  CheckCircle2,
+  Sparkles
 } from 'lucide-react'
-import { Button } from '../ui/button'
+import { Button, Badge } from '../ui'
 import { useAccountsStore } from '@/store/accounts'
+import { useRefreshTasksStore } from '@/store/refreshTasks'
 import { AccountLivenessPanel } from '../AccountLivenessPanel'
 import { OfficialKeyHistoryDialog } from '../accounts/OfficialKeyHistoryDialog'
 import { PendingOfficialKeyResults } from '../accounts/PendingOfficialKeyResults'
 import { RefreshTasksCard } from '../RefreshTasksCard'
-import { useWindowVisibility } from '../../hooks/useWindowVisibility'
+import { cn } from '@/lib/utils'
 import {
   maskAccountField,
   normalizeAccountPrivacy,
@@ -32,18 +49,34 @@ import type {
   OfficialKeyRefreshState,
   OfficialKeyRefreshSettings
 } from '../../../../shared/officialApiKeys'
+import type { KeyGatewayStatus } from '../../../../shared/keyGateway'
+
+interface ProxyStatusSnapshot {
+  running: boolean
+  config?: {
+    host?: string
+    port?: number
+    upstreamSource?: 'oauth' | 'apiKey'
+    officialKeySelectionMode?: 'all' | 'groups' | 'specific'
+    officialKeyIds?: string[]
+    officialKeyGroupIds?: string[]
+  } | null
+}
 
 function unwrap<T>(result: OfficialKeyResult<T>): T {
   if (!result.success) throw new Error(result.error)
   return result.data
 }
+
 const date = (value?: number): string => (value ? new Date(value).toLocaleString() : '—')
+
 export function OfficialKeysPage(): React.JSX.Element {
-  const visible = useWindowVisibility()
   const lastRefreshVersion = useRef('')
   const accounts = useAccountsStore((state) => state.accounts)
   const privacy = useAccountsStore((state) => state.privacyMode)
   const maskEmail = useAccountsStore((state) => state.maskEmail)
+  const refreshTasks = useRefreshTasksStore((state) => state.tasks)
+
   const [keys, setKeys] = useState<OfficialKeySummary[]>([])
   const [groups, setGroups] = useState<OfficialKeyGroup[]>([])
   const [selected, setSelected] = useState(new Set<string>())
@@ -69,6 +102,9 @@ export function OfficialKeysPage(): React.JSX.Element {
   const [historyId, setHistoryId] = useState('')
   const [refreshState, setRefreshState] = useState<OfficialKeyRefreshState | null>(null)
   const [refreshDraft, setRefreshDraft] = useState<OfficialKeyRefreshSettings | null>(null)
+  const [gatewayStatus, setGatewayStatus] = useState<KeyGatewayStatus | null>(null)
+  const [proxyStatus, setProxyStatus] = useState<ProxyStatusSnapshot | null>(null)
+  const [copiedEndpoint, setCopiedEndpoint] = useState(false)
   const [viewMode, setViewMode] = useState<'card' | 'compact' | 'list'>(() => {
     const mode = localStorage.getItem('official-key-view')
     return mode === 'card' || mode === 'compact' ? mode : 'list'
@@ -96,24 +132,57 @@ export function OfficialKeysPage(): React.JSX.Element {
   const draggingGroup = useRef<string | null>(null)
   const [editKey, setEditKey] = useState<OfficialKeySummary | null>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  const fetchList = async (): Promise<void> => {
+
+  const fetchList = useCallback(async (): Promise<void> => {
     const result = unwrap(await window.api.officialKeys.list())
     setKeys(result.keys)
     setGroups(result.groups)
     setSelected(
       (previous) => new Set([...previous].filter((id) => result.keys.some((key) => key.id === id)))
     )
-  }
+  }, [])
+
+  const fetchRuntimeStatus = useCallback(async (): Promise<void> => {
+    const [gw, proxy] = await Promise.all([
+      window.api.keyGateway.status().catch(() => null),
+      window.api.proxyGetStatus().catch(() => null)
+    ])
+    if (gw?.success) setGatewayStatus(gw.data)
+    if (proxy) {
+      setProxyStatus({
+        running: !!proxy.running,
+        config: (proxy.config ?? null) as ProxyStatusSnapshot['config']
+      })
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
-    void window.api.officialKeys
-      .list()
-      .then((result) => {
+    void Promise.all([
+      window.api.officialKeys.list(),
+      window.api.officialKeys.refreshState(),
+      window.api.keyGateway.status().catch(() => null),
+      window.api.proxyGetStatus().catch(() => null)
+    ])
+      .then(([listRes, refRes, gwRes, proxyRes]) => {
         if (!active) return
-        if (result.success) {
-          setKeys(result.data.keys)
-          setGroups(result.data.groups)
-        } else setError(result.error)
+        if (listRes.success) {
+          setKeys(listRes.data.keys)
+          setGroups(listRes.data.groups)
+        } else {
+          setError(listRes.error)
+        }
+        if (refRes.success) {
+          setRefreshState(refRes.data)
+          setRefreshDraft((previous) => previous ?? refRes.data.settings)
+        }
+        if (gwRes?.success) setGatewayStatus(gwRes.data)
+        if (proxyRes) {
+          setProxyStatus({
+            running: !!proxyRes.running,
+            config: (proxyRes.config ?? null) as ProxyStatusSnapshot['config']
+          })
+        }
       })
       .catch(() => {
         if (active) setError('官方Key库读取失败')
@@ -122,6 +191,45 @@ export function OfficialKeysPage(): React.JSX.Element {
       active = false
     }
   }, [])
+
+  // 订阅代理状态变化事件，避免无意义定时轮询
+  useEffect(() => {
+    const unsub = window.api.onProxyStatusChange?.(() => {
+      void fetchRuntimeStatus()
+    })
+    return () => {
+      unsub?.()
+    }
+  }, [fetchRuntimeStatus])
+
+  // 根据事件驱动的刷新任务变更按需刷新列表（彻底替代 2s 空轮询）
+  const latestKeyCheckTask = useMemo(
+    () => refreshTasks.find((task) => task.kind === 'official-key-check'),
+    [refreshTasks]
+  )
+  const activeKeyCheckTask = useMemo(
+    () =>
+      refreshTasks.find(
+        (task) =>
+          task.kind === 'official-key-check' &&
+          (task.status === 'running' || task.status === 'waiting' || task.status === 'stopping')
+      ),
+    [refreshTasks]
+  )
+  useEffect(() => {
+    if (!latestKeyCheckTask) return
+    const version = `${latestKeyCheckTask.id}:${latestKeyCheckTask.status}:${latestKeyCheckTask.completed}:${latestKeyCheckTask.finishedAt ?? ''}`
+    if (version === lastRefreshVersion.current) return
+    lastRefreshVersion.current = version
+    void fetchList().catch(() => {})
+    void window.api.officialKeys
+      .refreshState()
+      .then((res) => {
+        if (res.success) setRefreshState(res.data)
+      })
+      .catch(() => {})
+  }, [latestKeyCheckTask, fetchList])
+
   useEffect(() => {
     let active = true
     try {
@@ -144,6 +252,7 @@ export function OfficialKeysPage(): React.JSX.Element {
       active = false
     }
   }, [])
+
   const batchId = batch?.id
   useEffect(() => {
     if (batchId) {
@@ -154,11 +263,12 @@ export function OfficialKeysPage(): React.JSX.Element {
       }
     }
   }, [batchId])
+
   useEffect(() => {
     if (!batch?.running) return
     const id = batch.id
-    let active = true,
-      pending = false
+    let active = true
+    let pending = false
     const timer = setInterval(() => {
       if (pending) return
       pending = true
@@ -182,6 +292,7 @@ export function OfficialKeysPage(): React.JSX.Element {
       clearInterval(timer)
     }
   }, [batch?.id, batch?.running])
+
   const filtered = useMemo(
     () =>
       keys
@@ -239,12 +350,13 @@ export function OfficialKeysPage(): React.JSX.Element {
       sort
     ]
   )
+
   useEffect(() => {
     const resize = (): void =>
       setColumns(
         viewMode === 'list'
           ? 1
-          : Math.max(1, Math.floor((scroller.current?.clientWidth ?? 600) / 330))
+          : Math.max(1, Math.floor((scroller.current?.clientWidth ?? 600) / 360))
       )
     resize()
     const observer = new ResizeObserver(resize)
@@ -256,40 +368,19 @@ export function OfficialKeysPage(): React.JSX.Element {
     }
     return () => observer.disconnect()
   }, [viewMode])
+
   const virtual = useVirtualizer({
     count: Math.ceil(filtered.length / columns),
     getScrollElement: () => scroller.current,
-    estimateSize: () => (viewMode === 'compact' ? 130 : 180),
+    estimateSize: () => (viewMode === 'compact' ? 148 : 196),
     overscan: 5,
     getItemKey: (index) => filtered[index * columns].id
   })
+
   useEffect(() => {
     virtual.measure()
   }, [viewMode, columns, virtual])
-  useEffect(() => {
-    if (!visible) return
-    let active = true
-    const load = async (): Promise<void> => {
-      const result = await window.api.officialKeys.refreshState()
-      if (active && result.success) {
-        setRefreshState(result.data)
-        setRefreshDraft((previous) => previous ?? result.data.settings)
-        const version = `${result.data.latest?.id ?? ''}:${result.data.latest?.completed ?? ''}:${result.data.latest?.finishedAt ?? ''}`
-        if (version !== lastRefreshVersion.current) {
-          lastRefreshVersion.current = version
-          await fetchList()
-        }
-      }
-    }
-    void load().catch(() => {})
-    const timer = setInterval(() => {
-      void load().catch(() => {})
-    }, 2000)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }, [visible])
+
   const run = async (work: () => Promise<void>): Promise<void> => {
     if (busy) return
     setBusy(true)
@@ -303,17 +394,135 @@ export function OfficialKeysPage(): React.JSX.Element {
       setBusy(false)
     }
   }
+
+  // 一键将指定 Key 启动或热切换到 Kiro IDE 官方 Key 网关
+  const startOrSwitchGateway = (key: OfficialKeySummary): void => {
+    void run(async () => {
+      if (!key.enabled) {
+        unwrap(await window.api.officialKeys.update(key.id, { enabled: true }))
+        await fetchList()
+      }
+      const currentGw = await window.api.keyGateway.status()
+      const status = currentGw.success ? currentGw.data : gatewayStatus
+      if (status?.running) {
+        if (status.keyId === key.id) {
+          const stopped = await window.api.keyGateway.stop()
+          if (!stopped.success) throw new Error(stopped.error)
+          setGatewayStatus(stopped.data)
+          setMessage('已停止 Kiro IDE 官方 Key 网关并恢复原端点配置。')
+          return
+        }
+        const switched = await window.api.keyGateway.selectKey(key.id)
+        if (!switched.success) throw new Error(switched.error)
+        setGatewayStatus(switched.data)
+        setMessage(`已将 Kiro IDE 网关热切换为「${mask('nickname', key.name)}」（无需重启 IDE）。`)
+        return
+      }
+      if (!status?.supported) {
+        throw new Error(
+          status?.reason ||
+            '当前 Kiro IDE 安装未通过网关兼容性核验，可先使用右侧「用于反代」启动本地 API 反代服务。'
+        )
+      }
+      if (
+        !confirm(
+          `启用 Kiro IDE 官方 Key 网关将备份并修改默认 Kiro 端点配置，指向「${key.name}」。启用后请重启 Kiro IDE，并保持管理器运行。继续？`
+        )
+      ) {
+        return
+      }
+      const started = await window.api.keyGateway.start({
+        keyId: key.id,
+        ideRegion: status.ideRegion || key.region,
+        krsPort: 0,
+        cpsPort: 0
+      })
+      if (!started.success) throw new Error(started.error)
+      setGatewayStatus(started.data)
+      setMessage(
+        `网关已启动（KRS :${started.data.krsPort} / CPS :${started.data.cpsPort}），请重启或重新加载 Kiro IDE 使端点生效。`
+      )
+    })
+  }
+
+  const stopGateway = (): void => {
+    void run(async () => {
+      const stopped = await window.api.keyGateway.stop()
+      if (!stopped.success) throw new Error(stopped.error)
+      setGatewayStatus(stopped.data)
+      setMessage('已停止 Kiro IDE 网关并恢复原设置。')
+    })
+  }
+
+  // 一键将单个 Key 或全部已启用 Key 设为反代上游并启动本地反代服务
+  const startProxyWithKey = (key?: OfficialKeySummary): void => {
+    void run(async () => {
+      if (key && !key.enabled) {
+        unwrap(await window.api.officialKeys.update(key.id, { enabled: true }))
+        await fetchList()
+      }
+      const patch = key
+        ? {
+            upstreamSource: 'apiKey',
+            officialKeySelectionMode: 'specific',
+            officialKeyIds: [key.id]
+          }
+        : {
+            upstreamSource: 'apiKey',
+            officialKeySelectionMode: 'all'
+          }
+      const updated = await window.api.proxyUpdateConfig(patch)
+      if (!updated.success) throw new Error(updated.error || '更新反代上游配置失败')
+      const current = await window.api.proxyGetStatus()
+      if (!current.running) {
+        const started = await window.api.proxyStart()
+        if (!started.success) throw new Error(started.error || '启动本地反代服务失败')
+      }
+      await fetchRuntimeStatus()
+      const latest = await window.api.proxyGetStatus()
+      const cfg = (latest.config ?? {}) as { host?: string; port?: number }
+      const host = cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host || '127.0.0.1'
+      const port = cfg.port || 5580
+      setMessage(
+        key
+          ? `已启用「${mask('nickname', key.name)}」为反代上游并运行在 http://${host}:${port}`
+          : `已启用全部官方 Key 为反代上游并运行在 http://${host}:${port}`
+      )
+    })
+  }
+
+  const stopProxy = (): void => {
+    void run(async () => {
+      const result = await window.api.proxyStop()
+      if (!result.success) throw new Error(result.error || '停止反代服务失败')
+      await fetchRuntimeStatus()
+      setMessage('本地 API 反代服务已停止。')
+    })
+  }
+
+  const isKeyUsedByProxy = (key: OfficialKeySummary): boolean => {
+    if (!proxyStatus?.running || proxyStatus.config?.upstreamSource !== 'apiKey' || !key.enabled)
+      return false
+    const mode = proxyStatus.config.officialKeySelectionMode ?? 'all'
+    if (mode === 'all') return true
+    if (mode === 'specific') return !!proxyStatus.config.officialKeyIds?.includes(key.id)
+    if (mode === 'groups')
+      return !!proxyStatus.config.officialKeyGroupIds?.includes(key.groupId || '__ungrouped__')
+    return false
+  }
+
   const refreshMany = (ids: string[]): void => {
     void run(async () => {
       const result = unwrap(await window.api.officialKeys.refreshMany(ids))
       setMessage(
         result.skipped
           ? '上一轮刷新尚未结束或没有可刷新的Key，本轮已跳过。'
-          : '刷新已开始，可在任务日志查看进度或停止。'
+          : '刷新已开始，可在任务中心或任务日志查看进度。'
       )
       setRefreshState(unwrap(await window.api.officialKeys.refreshState()))
     })
   }
+
   const exportKeys = (): void => {
     void run(async () => {
       const ids = selected.size ? [...selected] : keys.map((key) => key.id)
@@ -323,6 +532,7 @@ export function OfficialKeysPage(): React.JSX.Element {
         setMessage(`已导出 ${ids.length} 把Key`)
     })
   }
+
   const removeKeys = (ids: string[]): void => {
     void run(async () => {
       if (!confirm(`从本地Key库移除 ${ids.length} 项？这不会撤销官方Key。`)) return
@@ -330,16 +540,19 @@ export function OfficialKeysPage(): React.JSX.Element {
       await fetchList()
     })
   }
+
   const copyKey = (id: string): void => {
     void run(async () => {
       const raw = unwrap(await window.api.officialKeys.reveal(id))
       await navigator.clipboard.writeText(raw)
-      setMessage('完整Key已复制')
+      setMessage('完整Key已复制到剪贴板')
     })
   }
+
   const openTest = (key: OfficialKeySummary): void => {
     setTestTarget({ id: key.id })
   }
+
   const changeGroup = (id: string): void => {
     void run(async () => {
       for (const keyId of selected)
@@ -347,6 +560,7 @@ export function OfficialKeysPage(): React.JSX.Element {
       await fetchList()
     })
   }
+
   const closeBatch = (): void => {
     if (
       !batch ||
@@ -366,18 +580,59 @@ export function OfficialKeysPage(): React.JSX.Element {
       }
     })
   }
+
+  const enabledCount = useMemo(() => keys.filter((k) => k.enabled).length, [keys])
+  const activeGatewayKey = useMemo(
+    () => (gatewayStatus?.keyId ? keys.find((k) => k.id === gatewayStatus.keyId) : undefined),
+    [gatewayStatus?.keyId, keys]
+  )
+  const proxyAddress = useMemo(() => {
+    const host =
+      proxyStatus?.config?.host === '0.0.0.0'
+        ? '127.0.0.1'
+        : proxyStatus?.config?.host || '127.0.0.1'
+    const port = proxyStatus?.config?.port || 5580
+    return `http://${host}:${port}`
+  }, [proxyStatus])
+
   const createdText =
     batch?.items
       .flatMap((item) => (item.key ? [`${item.key.rawKey}----${item.key.region}`] : []))
       .join('\n') ?? ''
+
   const renderKey = (key: OfficialKeySummary): React.JSX.Element => {
     const remaining = Math.max(0, (key.usage?.limit ?? 0) - (key.usage?.current ?? 0))
+    const usedPercent = key.usage
+      ? Math.min(100, Math.max(0, (key.usage.percentUsed ?? 0) * 100))
+      : 0
+    const isGwActive = !!gatewayStatus?.running && gatewayStatus.keyId === key.id
+    const isProxyActive = isKeyUsedByProxy(key)
+    const isSpecificProxyActive =
+      isProxyActive &&
+      proxyStatus?.config?.officialKeySelectionMode === 'specific' &&
+      proxyStatus?.config?.officialKeyIds?.length === 1 &&
+      proxyStatus?.config?.officialKeyIds[0] === key.id
+    const groupName = key.groupId ? groups.find((group) => group.id === key.groupId)?.name : undefined
+
     return (
-      <article className="border rounded-xl p-3 space-y-2 bg-card">
-        <div className="flex justify-between gap-2">
-          <label className="flex gap-2 items-center min-w-0">
+      <article
+        className={cn(
+          'rounded-2xl border p-3.5 space-y-3 transition-[border-color,box-shadow,background-color] duration-150 bg-[var(--card-solid)]',
+          isGwActive
+            ? 'border-emerald-500/50 ring-1 ring-emerald-500/20 shadow-sm'
+            : isProxyActive
+              ? 'border-primary/45 ring-1 ring-primary/15 shadow-sm'
+              : selected.has(key.id)
+                ? 'border-primary/50 bg-primary/[0.03]'
+                : 'border-border/70 hover:border-border'
+        )}
+      >
+        {/* 顶栏：选择框 + 名称/前缀 + 语义状态徽章 */}
+        <div className="flex items-start justify-between gap-2">
+          <label className="flex gap-2.5 items-center min-w-0 cursor-pointer">
             <input
               type="checkbox"
+              className="rounded border-input accent-primary"
               checked={selected.has(key.id)}
               onChange={(e) =>
                 setSelected((previous) => {
@@ -388,657 +643,1089 @@ export function OfficialKeysPage(): React.JSX.Element {
                 })
               }
             />
-            <span className="font-medium truncate">{mask('nickname', key.name)}</span>
-            <span className="font-mono text-xs text-muted-foreground">
-              {mask('apiKey', key.prefix)}…
-            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-semibold text-sm truncate text-foreground">
+                  {mask('nickname', key.name)}
+                </span>
+                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-md bg-muted/70 text-muted-foreground shrink-0">
+                  {mask('apiKey', key.prefix)}…
+                </span>
+              </div>
+              {viewMode !== 'compact' && (
+                <div className="flex items-center flex-wrap gap-1.5 mt-1 text-[11px] text-muted-foreground">
+                  <span className="px-1.5 py-0.2 rounded bg-muted/50">{key.region}</span>
+                  {key.subscription && (
+                    <span className="px-1.5 py-0.2 rounded bg-primary/10 text-primary font-medium">
+                      {key.subscription}
+                    </span>
+                  )}
+                  {groupName && (
+                    <span className="px-1.5 py-0.2 rounded bg-muted/60">
+                      {mask('group', groupName)}
+                    </span>
+                  )}
+                  {key.email && <span className="truncate">{mask('email', key.email)}</span>}
+                </div>
+              )}
+            </div>
           </label>
-          <span
-            className={
-              key.status === 'error' ? 'text-destructive text-xs' : 'text-muted-foreground text-xs'
-            }
-          >
-            {key.status === 'active' ? '正常' : key.status === 'error' ? '异常' : '未检查'} ·{' '}
-            {key.enabled ? '已启用' : '已停用'}
-          </span>
+
+          <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+            {isGwActive && (
+              <Badge className="h-5 px-2 text-[10px] bg-emerald-500 text-white border-0 gap-1">
+                <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                网关运行中
+              </Badge>
+            )}
+            {isProxyActive && (
+              <Badge className="h-5 px-2 text-[10px] bg-primary text-primary-foreground border-0">
+                反代上游
+              </Badge>
+            )}
+            <Badge
+              variant="outline"
+              className={cn(
+                'h-5 px-2 text-[10px]',
+                key.status === 'active' &&
+                  'text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/8',
+                key.status === 'error' &&
+                  'text-destructive border-destructive/30 bg-destructive/8',
+                key.status === 'unknown' && 'text-muted-foreground'
+              )}
+            >
+              {key.status === 'active' ? '正常' : key.status === 'error' ? '异常' : '未检查'} ·{' '}
+              {key.enabled ? '已启用' : '已停用'}
+            </Badge>
+          </div>
         </div>
-        {viewMode === 'compact' && (
-          <p className="text-xs text-muted-foreground">
-            {key.usage
-              ? `${key.usage.current.toFixed(2)} / ${key.usage.limit.toFixed(2)} · 剩余 ${remaining.toFixed(2)}`
-              : '额度待刷新'}
+
+        {/* 额度可视化区 */}
+        <div className="rounded-xl bg-muted/35 border border-border/50 px-3 py-2 space-y-1.5">
+          <div className="flex items-center justify-between text-xs tabular-nums">
+            <span className="text-muted-foreground">
+              {key.usage ? (
+                <>
+                  已用 <strong className="text-foreground">{key.usage.current.toFixed(2)}</strong> /{' '}
+                  {key.usage.limit.toFixed(2)}
+                </>
+              ) : (
+                '额度待刷新'
+              )}
+            </span>
+            <span className="font-medium text-foreground">
+              {key.usage ? `剩余 ${remaining.toFixed(2)}` : '—'}
+            </span>
+          </div>
+          {key.usage && (
+            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+              <div
+                className={cn(
+                  'h-full rounded-full transition-[width] duration-300',
+                  usedPercent >= 95
+                    ? 'bg-destructive'
+                    : usedPercent >= 80
+                      ? 'bg-amber-500'
+                      : 'bg-primary'
+                )}
+                style={{ width: `${usedPercent}%` }}
+              />
+            </div>
+          )}
+          {viewMode !== 'compact' && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+              <span>
+                重置{' '}
+                {key.usage?.nextResetDate
+                  ? new Date(key.usage.nextResetDate).toLocaleDateString()
+                  : '—'}
+              </span>
+              <span>检查 {date(key.checkedAt)}</span>
+              {key.userId && <span className="truncate">{mask('userId', key.userId)}</span>}
+              {key.note && <span className="truncate">{mask('notes', key.note)}</span>}
+            </div>
+          )}
+        </div>
+
+        {key.error && (
+          <p className="text-xs text-destructive bg-destructive/8 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate" title={key.error}>
+              {key.error}
+            </span>
           </p>
         )}
-        {viewMode !== 'compact' && (
-          <div className="text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
-            <span>{key.region}</span>
-            <span>{key.subscription || '订阅未知'}</span>
-            <span>{key.email ? mask('email', key.email) : '邮箱未知'}</span>
-            <span>
-              额度{' '}
-              {key.usage
-                ? `${key.usage.current.toFixed(2)} / ${key.usage.limit.toFixed(2)}，剩余 ${remaining.toFixed(2)}`
-                : '待刷新'}
-            </span>
-            <span>
-              重置{' '}
-              {key.usage?.nextResetDate
-                ? new Date(key.usage.nextResetDate).toLocaleDateString()
-                : '—'}
-            </span>
-            <span>检查 {date(key.checkedAt)}</span>
-            {key.userId && <span>{mask('userId', key.userId)}</span>}
-            {key.note && <span>{mask('notes', key.note)}</span>}
-            {key.groupId && (
-              <span>{mask('group', groups.find((group) => group.id === key.groupId)?.name)}</span>
-            )}
+
+        {/* 操作区：左侧主启动动作，右侧管理动作 */}
+        <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <Button
+              size="sm"
+              variant={isGwActive ? 'destructive' : 'default'}
+              className="h-7 px-2.5 text-xs rounded-lg"
+              disabled={busy}
+              onClick={() => startOrSwitchGateway(key)}
+              title={
+                isGwActive
+                  ? '停止 Kiro IDE 网关并恢复原端点'
+                  : gatewayStatus?.running
+                    ? '将运行中的 Kiro IDE 网关无缝切换为此 Key'
+                    : '使用此 Key 启动 Kiro IDE 官方 Key 网关'
+              }
+            >
+              {isGwActive ? (
+                <>
+                  <Square className="h-3 w-3" />
+                  停止网关
+                </>
+              ) : gatewayStatus?.running ? (
+                <>
+                  <Power className="h-3 w-3" />
+                  切到网关
+                </>
+              ) : (
+                <>
+                  <Power className="h-3 w-3" />
+                  启动网关
+                </>
+              )}
+            </Button>
+            <Button
+              size="sm"
+              variant={isSpecificProxyActive ? 'secondary' : 'outline'}
+              className="h-7 px-2.5 text-xs rounded-lg"
+              disabled={busy}
+              onClick={() => startProxyWithKey(key)}
+              title="将此 Key 设为本地 API 反代上游并启动反代服务"
+            >
+              <Server className="h-3 w-3" />
+              {isSpecificProxyActive ? '反代使用中' : '用于反代'}
+            </Button>
           </div>
-        )}
-        {key.error && <p className="text-xs text-destructive truncate">{key.error}</p>}
-        <div className="flex gap-1 flex-wrap">
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => copyKey(key.id)}>
-            <Copy className="h-3.5 w-3.5 mr-1" />
-            复制Key
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => refreshMany([key.id])}>
-            刷新
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => openTest(key)}>
-            <Play className="h-3.5 w-3.5 mr-1" />
-            测活
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setHistoryId(key.id)}>
-            额度历史
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditKey({ ...key })}>
-            编辑
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                unwrap(await window.api.officialKeys.update(key.id, { enabled: !key.enabled }))
-                await fetchList()
-              })
-            }
-          >
-            {key.enabled ? '停用' : '启用'}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => removeKeys([key.id])}>
-            移除
-          </Button>
+
+          <div className="flex items-center gap-0.5 flex-wrap">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() => refreshMany([key.id])}
+              title="刷新此 Key 额度"
+            >
+              <RefreshCw className="h-3 w-3" />
+              刷新
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() => openTest(key)}
+              title="真实对话测活"
+            >
+              <Play className="h-3 w-3" />
+              测活
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() => copyKey(key.id)}
+              title="复制完整 Key"
+            >
+              <Copy className="h-3 w-3" />
+              复制
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() => setHistoryId(key.id)}
+              title="查看额度历史"
+            >
+              <History className="h-3 w-3" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() => setEditKey({ ...key })}
+              title="编辑 Key 信息"
+            >
+              <Pencil className="h-3 w-3" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  unwrap(await window.api.officialKeys.update(key.id, { enabled: !key.enabled }))
+                  await fetchList()
+                  await fetchRuntimeStatus()
+                })
+              }
+            >
+              {key.enabled ? '停用' : '启用'}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+              disabled={busy}
+              onClick={() => removeKeys([key.id])}
+              title="从本地库移除"
+            >
+              <Trash2 className="h-3 w-3" />
+            </Button>
+          </div>
         </div>
       </article>
     )
   }
+
   return (
-    <div className="h-full flex flex-col p-4 gap-3 overflow-hidden">
-      <div className="flex justify-end">
+    <div className="h-full flex flex-col p-4 md:p-5 gap-3.5 overflow-hidden">
+      <div className="flex justify-end empty:hidden">
         <PendingOfficialKeyResults />
       </div>
-      <header className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <h1 className="text-xl font-semibold flex gap-2 items-center">
-            <KeyRound className="h-5 w-5" />
-            官方 API Key
-          </h1>
-          <p className="text-xs text-muted-foreground mt-1">
-            管理 Kiro 官方 ksk_ 凭据 · {keys.length} 把 · 筛选 {filtered.length} 把
-          </p>
+
+      {/* 顶部 Hero 区域 */}
+      <header className="page-hero px-5 py-4 shrink-0">
+        <div className="relative flex items-center justify-between gap-4 flex-wrap">
+          <div className="flex items-center gap-3.5">
+            <div className="p-2.5 rounded-2xl bg-primary text-primary-foreground shadow-lg shadow-primary/20">
+              <KeyRound className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-foreground flex items-center gap-2">
+                官方 API Key
+                <Badge variant="secondary" className="text-[11px] h-5 font-medium tabular-nums">
+                  {enabledCount}/{keys.length} 已启用
+                </Badge>
+              </h1>
+              <p className="text-xs text-muted-foreground mt-0.5 tabular-nums">
+                管理 Kiro 官方 ksk_ 凭据，一键启动 Kiro IDE 网关或接入本地 API 反代 · 当前筛选{' '}
+                {filtered.length} 把
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button size="sm" disabled={busy} onClick={() => setShowImport(true)}>
+              <Plus className="h-4 w-4" />
+              导入 Key
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !!batch}
+              onClick={() => setCreateAccounts(new Set())}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              从账号批量创建
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !keys.length}
+              onClick={exportKeys}
+            >
+              <Download className="h-3.5 w-3.5" />
+              导出
+            </Button>
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none pl-1">
+              <input
+                type="checkbox"
+                checked={exportWithRegion}
+                onChange={(event) => setExportWithRegion(event.target.checked)}
+              />
+              含区域
+            </label>
+          </div>
         </div>
-        <div className="flex gap-2">
-          <Button size="sm" disabled={busy} onClick={() => setShowImport(true)}>
-            <Plus className="h-4 w-4 mr-1" />
-            导入
+
+        {/* 双通道运行控制台（Launchpad）：让导入后的 Key 立即有明确的使用与启动入口 */}
+        <div className="relative mt-3.5 pt-3.5 border-t border-border/50 grid md:grid-cols-2 gap-2.5">
+          {/* 通道 1：Kiro IDE 网关 */}
+          <div className="rounded-2xl border border-border/60 bg-background/60 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                <Radio
+                  className={cn(
+                    'h-3.5 w-3.5',
+                    gatewayStatus?.running ? 'text-emerald-500' : 'text-muted-foreground'
+                  )}
+                />
+                <span>Kiro IDE 网关</span>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    'h-4 px-1.5 text-[10px]',
+                    gatewayStatus?.running
+                      ? 'text-emerald-600 dark:text-emerald-400 border-emerald-500/30 bg-emerald-500/10'
+                      : 'text-muted-foreground'
+                  )}
+                >
+                  {gatewayStatus?.running ? '运行中' : '未启动'}
+                </Badge>
+              </div>
+              <p className="text-[11px] text-muted-foreground truncate tabular-nums">
+                {gatewayStatus?.running
+                  ? `${activeGatewayKey ? mask('nickname', activeGatewayKey.name) : '已选 Key'} · KRS :${gatewayStatus.krsPort} / CPS :${gatewayStatus.cpsPort}`
+                  : gatewayStatus?.supported
+                    ? `Kiro ${gatewayStatus.clientVersion} 已核验，点击下方任意 Key 的「启动网关」即可启用`
+                    : gatewayStatus?.reason || '正在检测 Kiro 客户端安装…'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {gatewayStatus?.running || gatewayStatus?.restorePending ? (
+                <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy} onClick={stopGateway}>
+                  <Square className="h-3 w-3" />
+                  停止
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={busy}
+                  onClick={() => void run(fetchRuntimeStatus)}
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  检测
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {/* 通道 2：本地 API 反代上游 */}
+          <div className="rounded-2xl border border-border/60 bg-background/60 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                <Server
+                  className={cn(
+                    'h-3.5 w-3.5',
+                    proxyStatus?.running && proxyStatus.config?.upstreamSource === 'apiKey'
+                      ? 'text-primary'
+                      : 'text-muted-foreground'
+                  )}
+                />
+                <span>本地 API 反代</span>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    'h-4 px-1.5 text-[10px]',
+                    proxyStatus?.running && proxyStatus.config?.upstreamSource === 'apiKey'
+                      ? 'text-primary border-primary/30 bg-primary/10'
+                      : 'text-muted-foreground'
+                  )}
+                >
+                  {proxyStatus?.running
+                    ? proxyStatus.config?.upstreamSource === 'apiKey'
+                      ? '官方 Key 生效中'
+                      : 'OAuth 账号运行中'
+                    : '未启动'}
+                </Badge>
+              </div>
+              <p className="text-[11px] text-muted-foreground truncate tabular-nums">
+                {proxyStatus?.running
+                  ? `端点 ${proxyAddress} · 可供 Claude Code / OpenCode / Cherry Studio 调用`
+                  : enabledCount > 0
+                    ? `共 ${enabledCount} 把已启用 Key，可一键作为本地 API 反代上游启动`
+                    : '请先导入并启用官方 Key，即可一键启动反代服务'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {proxyStatus?.running && proxyStatus.config?.upstreamSource === 'apiKey' ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(proxyAddress)
+                      setCopiedEndpoint(true)
+                      setTimeout(() => setCopiedEndpoint(false), 1500)
+                    }}
+                    title="复制反代端点地址"
+                  >
+                    {copiedEndpoint ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                  </Button>
+                  <Button size="sm" variant="outline" className="h-7 text-xs" disabled={busy} onClick={stopProxy}>
+                    <Square className="h-3 w-3" />
+                    停止
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  className="h-7 text-xs"
+                  disabled={busy || enabledCount === 0}
+                  onClick={() => startProxyWithKey(undefined)}
+                >
+                  <Play className="h-3 w-3" />
+                  全部 Key 启动反代
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-muted-foreground"
+                title="前往 API 反代设置页"
+                onClick={() =>
+                  window.dispatchEvent(new CustomEvent('navigate-page', { detail: 'proxy' }))
+                }
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* 工具栏：搜索、筛选、分段视图切换 */}
+      <div className="glass-toolbar rounded-2xl border border-border/60 px-3.5 py-2.5 space-y-2.5 shrink-0">
+        <div className="flex flex-wrap gap-2 items-center text-xs">
+          <input
+            className="h-8 border border-input bg-background/80 rounded-xl px-3 flex-1 min-w-48 text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
+            placeholder="搜索名称、前缀、邮箱、备注…"
+            aria-label="搜索官方Key"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <select
+            className="h-8 border border-input bg-background/80 rounded-xl px-2.5 text-xs"
+            aria-label="分组筛选"
+            value={groupFilter}
+            onChange={(e) => {
+              setGroupFilter(e.target.value)
+              setGroupFilters(e.target.value === 'all' ? [] : [e.target.value])
+            }}
+          >
+            <option value="all">全部分组</option>
+            <option value="none">未分组</option>
+            {groups.map((group) => (
+              <option key={group.id} value={group.id}>
+                {mask('group', group.name)}
+              </option>
+            ))}
+          </select>
+          <select
+            className="h-8 border border-input bg-background/80 rounded-xl px-2.5 text-xs"
+            aria-label="状态筛选"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+          >
+            <option value="all">全部状态</option>
+            <option value="active">正常</option>
+            <option value="error">异常</option>
+            <option value="unknown">未检查</option>
+          </select>
+          <select
+            className="h-8 border border-input bg-background/80 rounded-xl px-2.5 text-xs"
+            aria-label="订阅筛选"
+            value={subscriptionFilter}
+            onChange={(e) => setSubscriptionFilter(e.target.value)}
+          >
+            <option value="all">全部订阅</option>
+            {[...new Set(keys.map((key) => key.subscription).filter(Boolean))].map((value) => (
+              <option key={value} value={value}>
+                {value}
+              </option>
+            ))}
+          </select>
+          <select
+            className="h-8 border border-input bg-background/80 rounded-xl px-2.5 text-xs"
+            aria-label="排序"
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+          >
+            <option value="newest">最新导入</option>
+            <option value="name">按名称</option>
+            <option value="remaining">剩余积分优先</option>
+          </select>
+
+          {/* 视图分段切换 */}
+          <div
+            role="radiogroup"
+            aria-label="Key展示方式"
+            className="inline-flex p-0.5 rounded-xl bg-muted/70 border border-border/60"
+          >
+            {(
+              [
+                { id: 'list', label: '列表', icon: LayoutList },
+                { id: 'card', label: '卡片', icon: LayoutGrid },
+                { id: 'compact', label: '紧凑', icon: Rows3 }
+              ] as const
+            ).map(({ id, label: tabLabel, icon: TabIcon }) => (
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={viewMode === id}
+                title={tabLabel}
+                onClick={() => setViewMode(id)}
+                className={cn(
+                  'inline-flex items-center gap-1 px-2 py-1 rounded-[10px] text-xs font-medium transition-all',
+                  viewMode === id
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                )}
+              >
+                <TabIcon className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">{tabLabel}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 批量操作 + 精细化控制 */}
+        <div className="flex flex-wrap items-center gap-2 text-xs pt-2 border-t border-border/40">
+          <label className="flex gap-1.5 items-center cursor-pointer select-none pr-1">
+            <input
+              type="checkbox"
+              checked={!!filtered.length && filtered.every((key) => selected.has(key.id))}
+              onChange={(e) =>
+                setSelected(e.target.checked ? new Set(filtered.map((key) => key.id)) : new Set())
+              }
+            />
+            <span className="tabular-nums">已选 {selected.size}</span>
+          </label>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            disabled={busy || !filtered.length}
+            onClick={() =>
+              refreshMany(selected.size ? [...selected] : filtered.map((key) => key.id))
+            }
+          >
+            <RefreshCw className="h-3 w-3" />
+            刷新额度
           </Button>
           <Button
             size="sm"
             variant="outline"
-            disabled={busy || !!batch}
-            onClick={() => setCreateAccounts(new Set())}
+            className="h-7 text-xs"
+            disabled={!selected.size}
+            onClick={() => setTestTarget({ ids: [...selected] })}
           >
-            从账号批量创建
+            <Play className="h-3 w-3" />
+            批量测活
           </Button>
-          <Button size="sm" variant="outline" disabled={busy || !keys.length} onClick={exportKeys}>
-            <Download className="h-4 w-4 mr-1" />
-            导出
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs"
+            disabled={busy || !selected.size}
+            onClick={() => removeKeys([...selected])}
+          >
+            <Trash2 className="h-3 w-3" />
+            移除
           </Button>
-          <label className="flex items-center gap-1 text-xs">
-            <input
-              type="checkbox"
-              checked={exportWithRegion}
-              onChange={(event) => setExportWithRegion(event.target.checked)}
-            />
-            导出含区域
-          </label>
-        </div>
-      </header>
-      <div className="flex flex-wrap gap-2 text-sm">
-        <input
-          className="border bg-background rounded px-3 py-1.5 flex-1 min-w-48"
-          placeholder="搜索名称、前缀、邮箱、备注"
-          aria-label="搜索官方Key"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-        <select
-          className="border bg-background rounded px-2"
-          aria-label="分组筛选"
-          value={groupFilter}
-          onChange={(e) => {
-            setGroupFilter(e.target.value)
-            setGroupFilters(e.target.value === 'all' ? [] : [e.target.value])
-          }}
-        >
-          <option value="all">全部分组</option>
-          <option value="none">未分组</option>
-          {groups.map((group) => (
-            <option key={group.id} value={group.id}>
-              {mask('group', group.name)}
-            </option>
-          ))}
-        </select>
-        <select
-          className="border bg-background rounded px-2"
-          aria-label="状态筛选"
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-        >
-          <option value="all">全部状态</option>
-          <option value="active">正常</option>
-          <option value="error">异常</option>
-          <option value="unknown">未检查</option>
-        </select>
-        <select
-          className="border bg-background rounded px-2"
-          aria-label="订阅筛选"
-          value={subscriptionFilter}
-          onChange={(e) => setSubscriptionFilter(e.target.value)}
-        >
-          <option value="all">全部订阅</option>
-          {[...new Set(keys.map((key) => key.subscription).filter(Boolean))].map((value) => (
-            <option key={value} value={value}>
-              {value}
-            </option>
-          ))}
-        </select>
-        <select
-          className="border bg-background rounded px-2"
-          aria-label="排序"
-          value={sort}
-          onChange={(e) => setSort(e.target.value)}
-        >
-          <option value="newest">最新导入</option>
-          <option value="name">名称</option>
-          <option value="remaining">剩余积分</option>
-        </select>
-      </div>
-      <div className="flex flex-wrap gap-2 text-xs items-center">
-        <span>剩余积分</span>
-        <input
-          type="number"
-          min="0"
-          className="border rounded bg-background px-2 py-1 w-24"
-          aria-label="最少剩余积分"
-          placeholder="最少"
-          value={minRemaining}
-          onChange={(e) => setMinRemaining(e.target.value)}
-        />
-        <input
-          type="number"
-          min="0"
-          className="border rounded bg-background px-2 py-1 w-24"
-          aria-label="最多剩余积分"
-          placeholder="最多"
-          value={maxRemaining}
-          onChange={(e) => setMaxRemaining(e.target.value)}
-        />
-        <span>总积分至少</span>
-        <input
-          type="number"
-          min="0"
-          className="border rounded bg-background px-2 py-1 w-24"
-          aria-label="最少总积分"
-          value={minTotal}
-          onChange={(e) => setMinTotal(e.target.value)}
-        />
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              const name = prompt('新分组名称')
-              if (name?.trim()) {
-                unwrap(await window.api.officialKeys.groupSave({ name }))
-                await fetchList()
-              }
-            })
-          }
-        >
-          <FolderPlus className="h-4 w-4 mr-1" />
-          新建分组
-        </Button>
-        {groupFilter !== 'all' && groupFilter !== 'none' && (
-          <>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  const name = prompt(
-                    '分组新名称',
-                    groups.find((group) => group.id === groupFilter)?.name
-                  )
-                  if (name?.trim()) {
-                    unwrap(await window.api.officialKeys.groupSave({ id: groupFilter, name }))
-                    await fetchList()
-                  }
-                })
-              }
-            >
-              改名
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  if (confirm('删除分组？其中Key会移到未分组。')) {
-                    unwrap(await window.api.officialKeys.groupRemove(groupFilter))
-                    setGroupFilter('all')
-                    await fetchList()
-                  }
-                })
-              }
-            >
-              删除分组
-            </Button>
-          </>
-        )}
-      </div>
-      <div className="flex flex-wrap items-center gap-2 border-y py-2 text-sm">
-        <label className="flex gap-2 items-center">
-          <input
-            type="checkbox"
-            checked={!!filtered.length && filtered.every((key) => selected.has(key.id))}
-            onChange={(e) =>
-              setSelected(e.target.checked ? new Set(filtered.map((key) => key.id)) : new Set())
-            }
-          />
-          已选 {selected.size}
-        </label>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy || !filtered.length}
-          onClick={() => refreshMany(selected.size ? [...selected] : filtered.map((key) => key.id))}
-        >
-          <RefreshCw className="h-3.5 w-3.5 mr-1" />
-          刷新额度
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy || !selected.size}
-          onClick={() => removeKeys([...selected])}
-        >
-          <Trash2 className="h-3.5 w-3.5 mr-1" />
-          移除
-        </Button>
-        <select
-          className="border bg-background rounded px-2 py-1"
-          aria-label="批量设置分组"
-          value=""
-          disabled={busy || !selected.size}
-          onChange={(e) => changeGroup(e.target.value === '__none' ? '' : e.target.value)}
-        >
-          <option value="">批量设置分组</option>
-          <option value="__none">移出分组</option>
-          {groups.map((group) => (
-            <option key={group.id} value={group.id}>
-              {mask('group', group.name)}
-            </option>
-          ))}
-        </select>
-        {refreshState?.active && (
+          <select
+            className="h-7 border border-input bg-background/80 rounded-lg px-2 text-xs"
+            aria-label="批量设置分组"
+            value=""
+            disabled={busy || !selected.size}
+            onChange={(e) => changeGroup(e.target.value === '__none' ? '' : e.target.value)}
+          >
+            <option value="">批量设分组</option>
+            <option value="__none">移出分组</option>
+            {groups.map((group) => (
+              <option key={group.id} value={group.id}>
+                {mask('group', group.name)}
+              </option>
+            ))}
+          </select>
+
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => void window.api.stopRefreshTask(refreshState.active!.id)}
-          >
-            <Square className="h-3 w-3 mr-1" />
-            停止当前刷新
-          </Button>
-        )}
-      </div>
-      <div className="flex gap-2 items-start flex-wrap text-xs">
-        <select
-          className="border rounded bg-background p-1"
-          aria-label="Key展示方式"
-          value={viewMode}
-          onChange={(e) => setViewMode(e.target.value as typeof viewMode)}
-        >
-          <option value="card">卡片</option>
-          <option value="compact">紧凑卡片</option>
-          <option value="list">列表</option>
-        </select>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!selected.size}
-          onClick={() => setTestTarget({ ids: [...selected] })}
-        >
-          批量流式测活
-        </Button>
-        <details className="relative">
-          <summary className="cursor-pointer border rounded px-2 py-1">高级筛选</summary>
-          <div className="absolute top-full mt-1 z-20 bg-background border rounded-xl p-3 shadow-lg w-[min(34rem,80vw)] grid grid-cols-2 gap-2">
-            <label>
-              总积分最多
-              <input
-                type="number"
-                min="0"
-                className="border rounded bg-background p-1 w-full"
-                value={maxTotal}
-                onChange={(e) => setMaxTotal(e.target.value)}
-              />
-            </label>
-            <label>
-              用量至少（%）
-              <input
-                type="number"
-                min="0"
-                className="border rounded bg-background p-1 w-full"
-                value={minUsage}
-                onChange={(e) => setMinUsage(e.target.value)}
-              />
-            </label>
-            <label>
-              用量最多（%）
-              <input
-                type="number"
-                min="0"
-                className="border rounded bg-background p-1 w-full"
-                value={maxUsage}
-                onChange={(e) => setMaxUsage(e.target.value)}
-              />
-            </label>
-            <label>
-              导入时间起
-              <input
-                type="datetime-local"
-                step="1"
-                className="border rounded bg-background p-1 w-full"
-                value={importedFrom}
-                onChange={(e) => setImportedFrom(e.target.value)}
-              />
-            </label>
-            <label>
-              导入时间止
-              <input
-                type="datetime-local"
-                step="1"
-                className="border rounded bg-background p-1 w-full"
-                value={importedTo}
-                onChange={(e) => setImportedTo(e.target.value)}
-              />
-            </label>
-            <label>
-              重置时间起
-              <input
-                type="datetime-local"
-                step="1"
-                className="border rounded bg-background p-1 w-full"
-                value={resetFrom}
-                onChange={(e) => setResetFrom(e.target.value)}
-              />
-            </label>
-            <label>
-              重置时间止
-              <input
-                type="datetime-local"
-                step="1"
-                className="border rounded bg-background p-1 w-full"
-                value={resetTo}
-                onChange={(e) => setResetTo(e.target.value)}
-              />
-            </label>
-            <button
-              type="button"
-              className="text-primary"
-              onClick={() => {
-                setMinRemaining('')
-                setMaxRemaining('')
-                setMinTotal('')
-                setMaxTotal('')
-                setMinUsage('')
-                setMaxUsage('')
-                setImportedFrom('')
-                setImportedTo('')
-                setResetFrom('')
-                setResetTo('')
-              }}
-            >
-              清空数值与时间筛选
-            </button>
-          </div>
-        </details>
-        <details className="relative">
-          <summary className="cursor-pointer border rounded px-2 py-1">多选分组 / 排序</summary>
-          <div className="absolute top-full mt-1 z-20 bg-background border rounded-xl p-3 shadow-lg w-64 space-y-2 max-h-64 overflow-auto">
-            <label className="flex gap-2">
-              <input
-                type="checkbox"
-                checked={groupFilters.includes('none')}
-                onChange={(e) =>
-                  setGroupFilters((previous) =>
-                    e.target.checked
-                      ? [...previous, 'none']
-                      : previous.filter((id) => id !== 'none')
-                  )
+            className="h-7 px-2 text-xs"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const name = prompt('新分组名称')
+                if (name?.trim()) {
+                  unwrap(await window.api.officialKeys.groupSave({ name }))
+                  await fetchList()
                 }
-              />
-              未分组
-            </label>
-            {groups.map((group, index) => (
-              <div
-                key={group.id}
-                draggable
-                onDragStart={() => {
-                  draggingGroup.current = group.id
-                }}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => {
-                  const from = draggingGroup.current
-                  draggingGroup.current = null
-                  if (!from || from === group.id) return
+              })
+            }
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            新建分组
+          </Button>
+
+          {groupFilter !== 'all' && groupFilter !== 'none' && (
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                disabled={busy}
+                onClick={() =>
                   void run(async () => {
-                    const ids = groups.map((item) => item.id).filter((id) => id !== from)
-                    ids.splice(ids.indexOf(group.id), 0, from)
-                    unwrap(await window.api.officialKeys.groupReorder(ids))
-                    await fetchList()
+                    const name = prompt(
+                      '分组新名称',
+                      groups.find((group) => group.id === groupFilter)?.name
+                    )
+                    if (name?.trim()) {
+                      unwrap(await window.api.officialKeys.groupSave({ id: groupFilter, name }))
+                      await fetchList()
+                    }
                   })
-                }}
-                className="flex gap-2 items-center"
+                }
               >
-                <label className="flex-1 flex gap-2">
+                改名
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-destructive"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    if (confirm('删除分组？其中Key会移到未分组。')) {
+                      unwrap(await window.api.officialKeys.groupRemove(groupFilter))
+                      setGroupFilter('all')
+                      await fetchList()
+                    }
+                  })
+                }
+              >
+                删分组
+              </Button>
+            </>
+          )}
+
+          {(activeKeyCheckTask || refreshState?.active) && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-destructive"
+              onClick={() =>
+                void window.api.stopRefreshTask((activeKeyCheckTask ?? refreshState!.active)!.id)
+              }
+            >
+              <Square className="h-3 w-3" />
+              停止刷新 ({(activeKeyCheckTask ?? refreshState!.active)!.completed}/
+              {(activeKeyCheckTask ?? refreshState!.active)!.total})
+            </Button>
+          )}
+
+          {/* 右侧折叠面板组 */}
+          <div className="flex items-center gap-1.5 ml-auto flex-wrap">
+            <details className="relative">
+              <summary className="cursor-pointer list-none inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border/60 bg-background/70 hover:bg-background">
+                <SlidersHorizontal className="h-3 w-3" />
+                高级筛选
+              </summary>
+              <div className="absolute right-0 top-full mt-1.5 z-30 bg-[var(--card-solid)] border border-border rounded-2xl p-3.5 shadow-xl w-[min(34rem,85vw)] grid grid-cols-2 gap-2.5 text-xs">
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">剩余积分最少</span>
+                  <input
+                    type="number"
+                    min="0"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    aria-label="最少剩余积分"
+                    value={minRemaining}
+                    onChange={(e) => setMinRemaining(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">剩余积分最多</span>
+                  <input
+                    type="number"
+                    min="0"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    aria-label="最多剩余积分"
+                    value={maxRemaining}
+                    onChange={(e) => setMaxRemaining(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">总积分至少</span>
+                  <input
+                    type="number"
+                    min="0"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    aria-label="最少总积分"
+                    value={minTotal}
+                    onChange={(e) => setMinTotal(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">总积分最多</span>
+                  <input
+                    type="number"
+                    min="0"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={maxTotal}
+                    onChange={(e) => setMaxTotal(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">用量至少（%）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={minUsage}
+                    onChange={(e) => setMinUsage(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">用量最多（%）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={maxUsage}
+                    onChange={(e) => setMaxUsage(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">导入时间起</span>
+                  <input
+                    type="datetime-local"
+                    step="1"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={importedFrom}
+                    onChange={(e) => setImportedFrom(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">导入时间止</span>
+                  <input
+                    type="datetime-local"
+                    step="1"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={importedTo}
+                    onChange={(e) => setImportedTo(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">重置时间起</span>
+                  <input
+                    type="datetime-local"
+                    step="1"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={resetFrom}
+                    onChange={(e) => setResetFrom(e.target.value)}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-muted-foreground">重置时间止</span>
+                  <input
+                    type="datetime-local"
+                    step="1"
+                    className="border border-input rounded-lg bg-background p-1.5 w-full"
+                    value={resetTo}
+                    onChange={(e) => setResetTo(e.target.value)}
+                  />
+                </label>
+                <div className="col-span-2 flex justify-end pt-1">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 text-xs text-primary"
+                    onClick={() => {
+                      setMinRemaining('')
+                      setMaxRemaining('')
+                      setMinTotal('')
+                      setMaxTotal('')
+                      setMinUsage('')
+                      setMaxUsage('')
+                      setImportedFrom('')
+                      setImportedTo('')
+                      setResetFrom('')
+                      setResetTo('')
+                    }}
+                  >
+                    清空数值与时间筛选
+                  </Button>
+                </div>
+              </div>
+            </details>
+
+            <details className="relative">
+              <summary className="cursor-pointer list-none inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border/60 bg-background/70 hover:bg-background">
+                分组排序
+              </summary>
+              <div className="absolute right-0 top-full mt-1.5 z-30 bg-[var(--card-solid)] border border-border rounded-2xl p-3 shadow-xl w-64 space-y-2 max-h-64 overflow-auto">
+                <label className="flex gap-2 items-center">
                   <input
                     type="checkbox"
-                    checked={groupFilters.includes(group.id)}
+                    checked={groupFilters.includes('none')}
                     onChange={(e) =>
                       setGroupFilters((previous) =>
                         e.target.checked
-                          ? [...previous, group.id]
-                          : previous.filter((id) => id !== group.id)
+                          ? [...previous, 'none']
+                          : previous.filter((id) => id !== 'none')
                       )
                     }
                   />
-                  {mask('group', group.name)}
+                  未分组
                 </label>
+                {groups.map((group, index) => (
+                  <div
+                    key={group.id}
+                    draggable
+                    onDragStart={() => {
+                      draggingGroup.current = group.id
+                    }}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      const from = draggingGroup.current
+                      draggingGroup.current = null
+                      if (!from || from === group.id) return
+                      void run(async () => {
+                        const ids = groups.map((item) => item.id).filter((id) => id !== from)
+                        ids.splice(ids.indexOf(group.id), 0, from)
+                        unwrap(await window.api.officialKeys.groupReorder(ids))
+                        await fetchList()
+                      })
+                    }}
+                    className="flex gap-2 items-center"
+                  >
+                    <label className="flex-1 flex gap-2 items-center">
+                      <input
+                        type="checkbox"
+                        checked={groupFilters.includes(group.id)}
+                        onChange={(e) =>
+                          setGroupFilters((previous) =>
+                            e.target.checked
+                              ? [...previous, group.id]
+                              : previous.filter((id) => id !== group.id)
+                          )
+                        }
+                      />
+                      {mask('group', group.name)}
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busy || index === 0}
+                      aria-label="分组上移"
+                      className="px-1.5 py-0.5 rounded hover:bg-muted disabled:opacity-30"
+                      onClick={() =>
+                        void run(async () => {
+                          const ids = groups.map((item) => item.id)
+                          ;[ids[index - 1], ids[index]] = [ids[index], ids[index - 1]]
+                          unwrap(await window.api.officialKeys.groupReorder(ids))
+                          await fetchList()
+                        })
+                      }
+                    >
+                      ↑
+                    </button>
+                  </div>
+                ))}
                 <button
                   type="button"
-                  disabled={busy || index === 0}
-                  aria-label="分组上移"
-                  onClick={() =>
-                    void run(async () => {
-                      const ids = groups.map((item) => item.id)
-                      ;[ids[index - 1], ids[index]] = [ids[index], ids[index - 1]]
-                      unwrap(await window.api.officialKeys.groupReorder(ids))
-                      await fetchList()
-                    })
-                  }
+                  className="text-primary text-xs hover:underline"
+                  onClick={() => {
+                    setGroupFilters([])
+                    setGroupFilter('all')
+                  }}
                 >
-                  ↑
+                  显示全部分组
                 </button>
               </div>
-            ))}
-            <button
-              type="button"
-              className="text-primary"
-              onClick={() => {
-                setGroupFilters([])
-                setGroupFilter('all')
-              }}
-            >
-              显示全部分组
-            </button>
-          </div>
-        </details>
-        <details className="relative">
-          <summary className="cursor-pointer border rounded px-2 py-1">Key隐私字段</summary>
-          <div className="absolute right-0 top-full mt-1 z-20 bg-background border rounded-xl p-3 shadow-lg w-48 space-y-2">
-            {(['email', 'apiKey', 'nickname', 'notes', 'group', 'userId'] as const).map((field) => (
-              <label key={field} className="flex gap-2">
-                <input
-                  type="checkbox"
-                  disabled={field === 'email' || field === 'apiKey'}
-                  checked={keyPrivacy[field] !== false}
-                  onChange={(e) => {
-                    const next = normalizeAccountPrivacy({
-                      ...keyPrivacy,
-                      [field]: e.target.checked
-                    })
-                    setKeyPrivacy(next)
-                    try {
-                      localStorage.setItem('official-key-privacy-fields', JSON.stringify(next))
-                    } catch {
-                      /* Session preferences remain available. */
-                    }
-                  }}
-                />
-                {
-                  {
-                    email: '邮箱（固定）',
-                    apiKey: 'Key（固定）',
-                    nickname: '名称',
-                    notes: '备注',
-                    group: '分组',
-                    userId: 'User ID'
-                  }[field]
-                }
-              </label>
-            ))}
-            <p className="text-muted-foreground">跟随全局隐私打码开关，字段选择单独保存。</p>
-          </div>
-        </details>
-        <details className="relative">
-          <summary className="cursor-pointer border rounded px-2 py-1">自动刷新</summary>
-          <div className="absolute right-0 top-full mt-1 z-20 bg-background border rounded-xl p-3 shadow-lg w-72 space-y-2">
-            {refreshDraft && (
-              <>
-                <label className="flex gap-2">
-                  <input
-                    type="checkbox"
-                    checked={refreshDraft.enabled}
-                    onChange={(e) =>
-                      setRefreshDraft({ ...refreshDraft, enabled: e.target.checked })
-                    }
-                  />
-                  定时刷新官方Key额度
-                </label>
-                <label className="block">
-                  间隔（分钟）
-                  <input
-                    type="number"
-                    min="1"
-                    max="1440"
-                    className="border rounded bg-background p-1 w-full"
-                    value={refreshDraft.intervalMinutes}
-                    onChange={(e) =>
-                      setRefreshDraft({ ...refreshDraft, intervalMinutes: Number(e.target.value) })
-                    }
-                  />
-                </label>
-                <label className="block">
-                  并发数
-                  <input
-                    type="number"
-                    min="1"
-                    max="20"
-                    className="border rounded bg-background p-1 w-full"
-                    value={refreshDraft.concurrency}
-                    onChange={(e) =>
-                      setRefreshDraft({ ...refreshDraft, concurrency: Number(e.target.value) })
-                    }
-                  />
-                </label>
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      setRefreshState(
-                        unwrap(await window.api.officialKeys.configureRefresh(refreshDraft))
-                      )
-                    })
-                  }
-                >
-                  保存计划
-                </Button>
-                <p>下次执行：{date(refreshState?.nextRunAt)}</p>
-                <p className="text-muted-foreground">
-                  使用任务中心的每N个等待M秒设置；已有轮次运行时跳过，不重叠。
+            </details>
+
+            <details className="relative">
+              <summary className="cursor-pointer list-none inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border/60 bg-background/70 hover:bg-background">
+                <Shield className="h-3 w-3" />
+                隐私字段
+              </summary>
+              <div className="absolute right-0 top-full mt-1.5 z-30 bg-[var(--card-solid)] border border-border rounded-2xl p-3 shadow-xl w-48 space-y-2">
+                {(['email', 'apiKey', 'nickname', 'notes', 'group', 'userId'] as const).map(
+                  (field) => (
+                    <label key={field} className="flex gap-2 items-center">
+                      <input
+                        type="checkbox"
+                        disabled={field === 'email' || field === 'apiKey'}
+                        checked={keyPrivacy[field] !== false}
+                        onChange={(e) => {
+                          const next = normalizeAccountPrivacy({
+                            ...keyPrivacy,
+                            [field]: e.target.checked
+                          })
+                          setKeyPrivacy(next)
+                          try {
+                            localStorage.setItem('official-key-privacy-fields', JSON.stringify(next))
+                          } catch {
+                            /* Session preferences remain available. */
+                          }
+                        }}
+                      />
+                      {
+                        {
+                          email: '邮箱（固定）',
+                          apiKey: 'Key（固定）',
+                          nickname: '名称',
+                          notes: '备注',
+                          group: '分组',
+                          userId: 'User ID'
+                        }[field]
+                      }
+                    </label>
+                  )
+                )}
+                <p className="text-[11px] text-muted-foreground">
+                  跟随全局隐私打码开关，字段选择单独保存。
                 </p>
-              </>
+              </div>
+            </details>
+
+            <details className="relative">
+              <summary className="cursor-pointer list-none inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border/60 bg-background/70 hover:bg-background">
+                <Clock className="h-3 w-3" />
+                自动刷新
+              </summary>
+              <div className="absolute right-0 top-full mt-1.5 z-30 bg-[var(--card-solid)] border border-border rounded-2xl p-3.5 shadow-xl w-72 space-y-2.5">
+                {refreshDraft && (
+                  <>
+                    <label className="flex gap-2 items-center">
+                      <input
+                        type="checkbox"
+                        checked={refreshDraft.enabled}
+                        onChange={(e) =>
+                          setRefreshDraft({ ...refreshDraft, enabled: e.target.checked })
+                        }
+                      />
+                      定时刷新官方Key额度
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-muted-foreground">间隔（分钟）</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="1440"
+                        className="border border-input rounded-lg bg-background p-1.5 w-full"
+                        value={refreshDraft.intervalMinutes}
+                        onChange={(e) =>
+                          setRefreshDraft({
+                            ...refreshDraft,
+                            intervalMinutes: Number(e.target.value)
+                          })
+                        }
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-muted-foreground">并发数</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="20"
+                        className="border border-input rounded-lg bg-background p-1.5 w-full"
+                        value={refreshDraft.concurrency}
+                        onChange={(e) =>
+                          setRefreshDraft({
+                            ...refreshDraft,
+                            concurrency: Number(e.target.value)
+                          })
+                        }
+                      />
+                    </label>
+                    <Button
+                      size="sm"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(async () => {
+                          setRefreshState(
+                            unwrap(await window.api.officialKeys.configureRefresh(refreshDraft))
+                          )
+                          setMessage('自动刷新计划已保存')
+                        })
+                      }
+                    >
+                      保存计划
+                    </Button>
+                    <p className="text-[11px] text-muted-foreground">
+                      下次执行：{date(refreshState?.nextRunAt)}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      复用任务中心的每 N 个等待 M 秒节流设置；已有轮次运行时自动跳过。
+                    </p>
+                  </>
+                )}
+              </div>
+            </details>
+
+            <details className="relative">
+              <summary className="cursor-pointer list-none inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-border/60 bg-background/70 hover:bg-background">
+                任务日志
+              </summary>
+              <div className="absolute right-0 top-full mt-1.5 z-30 bg-[var(--card-solid)] border border-border rounded-2xl p-2 shadow-xl w-[min(36rem,88vw)] max-h-80 overflow-auto">
+                <RefreshTasksCard />
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+
+      {/* 状态提示条 */}
+      {error && (
+        <div
+          role="alert"
+          className="text-xs text-destructive bg-destructive/10 border border-destructive/20 rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {error}
+          </span>
+          <button type="button" onClick={() => setError('')} className="opacity-70 hover:opacity-100">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      {message && !error && (
+        <div
+          role="status"
+          className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {message}
+          </span>
+          <button
+            type="button"
+            onClick={() => setMessage('')}
+            className="opacity-70 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Key 虚拟化列表 */}
+      <div ref={scroller} className="flex-1 overflow-auto min-h-0 pr-0.5">
+        {!filtered.length && (
+          <div className="flex flex-col items-center justify-center py-16 text-center">
+            <span className="p-4 rounded-2xl bg-muted/60 mb-3">
+              <KeyRound className="h-8 w-8 text-muted-foreground/50" />
+            </span>
+            <p className="text-sm font-medium text-foreground">
+              {keys.length ? '没有符合筛选条件的官方 Key' : '还没有导入官方 API Key'}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1 max-w-md">
+              导入 ksk_ 格式的官方 Key 后，可直接点击卡片上的「启动网关」或「用于反代」立即投入使用。
+            </p>
+            {!keys.length && (
+              <Button size="sm" className="mt-4" onClick={() => setShowImport(true)}>
+                <Plus className="h-4 w-4" />
+                立即导入 Key
+              </Button>
             )}
           </div>
-        </details>
-      </div>
-      {refreshState?.active && (
-        <p className="text-xs text-muted-foreground">
-          刷新 {refreshState.active.completed}/{refreshState.active.total} · 成功{' '}
-          {refreshState.active.succeeded} · 失败 {refreshState.active.failed}
-          {refreshState.active.waitingUntil
-            ? ` · 等待至 ${date(refreshState.active.waitingUntil)}`
-            : ''}
-        </p>
-      )}
-      <details className="text-xs">
-        <summary className="cursor-pointer">刷新任务日志与节流设置</summary>
-        <div className="max-h-64 overflow-auto">
-          <RefreshTasksCard />
-        </div>
-      </details>
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      {message && (
-        <p role="status" className="text-sm text-muted-foreground">
-          {message}
-        </p>
-      )}
-      <div ref={scroller} className="flex-1 overflow-auto min-h-0">
-        {!filtered.length && (
-          <p className="text-center py-12 text-muted-foreground">
-            没有符合条件的官方Key。可导入 ksk_ Key 或从账号创建。
-          </p>
         )}
         <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
           {virtual.getVirtualItems().map((item) => (
@@ -1046,7 +1733,7 @@ export function OfficialKeysPage(): React.JSX.Element {
               key={item.key}
               data-index={item.index}
               ref={virtual.measureElement}
-              className="absolute w-full pb-2 grid gap-2"
+              className="absolute w-full pb-2.5 grid gap-2.5"
               style={{
                 transform: `translateY(${item.start}px)`,
                 gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`
@@ -1059,6 +1746,8 @@ export function OfficialKeysPage(): React.JSX.Element {
           ))}
         </div>
       </div>
+
+      {/* 导入弹窗 */}
       {showImport && (
         <Modal
           error={error}
@@ -1070,88 +1759,127 @@ export function OfficialKeysPage(): React.JSX.Element {
             }
           }}
         >
-          <p className="text-sm text-muted-foreground">
-            每行一个 ksk_ Key，或 Key----区域。自动跳过重复项；保存到加密库。
+          <p className="text-xs text-muted-foreground">
+            每行一个 ksk_ Key，或使用 <code className="px-1 py-0.5 rounded bg-muted">Key----区域</code>{' '}
+            格式。自动跳过重复项并加密保存到安全存储库。
           </p>
-          <input
-            className="border bg-background rounded p-2 w-full"
-            aria-label="默认区域"
-            value={region}
-            onChange={(e) => setRegion(e.target.value)}
-          />
-          <textarea
-            className="border bg-background rounded p-2 w-full font-mono text-xs"
-            aria-label="官方Key导入内容"
-            rows={8}
-            value={importText}
-            onChange={(e) => setImportText(e.target.value)}
-          />
-          <Button
-            disabled={busy || !importText.trim()}
-            onClick={() =>
-              void run(async () => {
-                const result = unwrap(await window.api.officialKeys.import(importText, region))
-                setMessage(`新增 ${result.added}，重复 ${result.duplicate}，无效 ${result.invalid}`)
-                if (!result.invalid) {
-                  setShowImport(false)
-                  setImportText('')
-                }
-                await fetchList()
-              })
-            }
-          >
-            导入
-          </Button>
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">默认区域</span>
+            <input
+              className="border border-input bg-background rounded-xl p-2 w-full text-sm"
+              aria-label="默认区域"
+              value={region}
+              onChange={(e) => setRegion(e.target.value)}
+            />
+          </label>
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">Key 内容</span>
+            <textarea
+              className="border border-input bg-background rounded-xl p-2.5 w-full font-mono text-xs"
+              aria-label="官方Key导入内容"
+              placeholder="ksk_xxxxxxxxxxxx&#10;ksk_yyyyyyyyyyyy----eu-west-1"
+              rows={8}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                setShowImport(false)
+                setImportText('')
+              }}
+            >
+              取消
+            </Button>
+            <Button
+              disabled={busy || !importText.trim()}
+              onClick={() =>
+                void run(async () => {
+                  const result = unwrap(await window.api.officialKeys.import(importText, region))
+                  setMessage(`新增 ${result.added}，重复 ${result.duplicate}，无效 ${result.invalid}`)
+                  if (!result.invalid) {
+                    setShowImport(false)
+                    setImportText('')
+                  }
+                  await fetchList()
+                })
+              }
+            >
+              确认导入
+            </Button>
+          </div>
         </Modal>
       )}
+
+      {/* 编辑弹窗 */}
       {editKey && (
         <Modal
           error={error}
-          title="编辑官方Key"
+          title="编辑官方 Key"
           onClose={() => {
             if (!busy) setEditKey(null)
           }}
         >
-          <input
-            className="border bg-background rounded p-2 w-full"
-            aria-label="Key名称"
-            value={editKey.name}
-            onChange={(e) => setEditKey({ ...editKey, name: e.target.value })}
-          />
-          <input
-            className="border bg-background rounded p-2 w-full"
-            aria-label="Key区域"
-            value={editKey.region}
-            onChange={(e) => setEditKey({ ...editKey, region: e.target.value })}
-          />
-          <textarea
-            className="border bg-background rounded p-2 w-full"
-            aria-label="Key备注"
-            value={editKey.note || ''}
-            onChange={(e) => setEditKey({ ...editKey, note: e.target.value })}
-          />
-          <Button
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                unwrap(
-                  await window.api.officialKeys.update(editKey.id, {
-                    name: editKey.name,
-                    region: editKey.region,
-                    note: editKey.note
-                  })
-                )
-                setEditKey(null)
-                await fetchList()
-              })
-            }
-          >
-            保存
-          </Button>
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">名称</span>
+            <input
+              className="border border-input bg-background rounded-xl p-2 w-full text-sm"
+              aria-label="Key名称"
+              value={editKey.name}
+              onChange={(e) => setEditKey({ ...editKey, name: e.target.value })}
+            />
+          </label>
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">区域</span>
+            <input
+              className="border border-input bg-background rounded-xl p-2 w-full text-sm"
+              aria-label="Key区域"
+              value={editKey.region}
+              onChange={(e) => setEditKey({ ...editKey, region: e.target.value })}
+            />
+          </label>
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">备注</span>
+            <textarea
+              className="border border-input bg-background rounded-xl p-2 w-full text-sm"
+              aria-label="Key备注"
+              rows={3}
+              value={editKey.note || ''}
+              onChange={(e) => setEditKey({ ...editKey, note: e.target.value })}
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="outline" disabled={busy} onClick={() => setEditKey(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  unwrap(
+                    await window.api.officialKeys.update(editKey.id, {
+                      name: editKey.name,
+                      region: editKey.region,
+                      note: editKey.note
+                    })
+                  )
+                  setEditKey(null)
+                  await fetchList()
+                })
+              }
+            >
+              保存更改
+            </Button>
+          </div>
         </Modal>
       )}
+
+      {/* 流式测活弹窗 */}
       {testTarget && (
-        <Modal error={error} title="官方Key流式测活" onClose={() => setTestTarget(null)}>
+        <Modal error={error} title="官方 Key 流式测活" onClose={() => setTestTarget(null)}>
           <AccountLivenessPanel
             initialKind="official-key"
             initialId={testTarget.id}
@@ -1159,24 +1887,30 @@ export function OfficialKeysPage(): React.JSX.Element {
           />
         </Modal>
       )}
+
       {historyId && <OfficialKeyHistoryDialog id={historyId} onClose={() => setHistoryId('')} />}
+
+      {/* 批量创建弹窗 */}
       {createAccounts && (
         <Modal
           error={error}
-          title="从账号批量创建官方Key"
+          title="从账号批量创建官方 Key"
           onClose={() => {
             if (!busy) setCreateAccounts(null)
           }}
         >
-          <input
-            className="border bg-background rounded p-2 w-full"
-            aria-label="批量Key名称"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-          />
-          <div className="max-h-64 overflow-auto space-y-2">
+          <label className="block space-y-1 text-xs">
+            <span className="text-muted-foreground font-medium">Key 名称前缀</span>
+            <input
+              className="border border-input bg-background rounded-xl p-2 w-full text-sm"
+              aria-label="批量Key名称"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </label>
+          <div className="max-h-64 overflow-auto space-y-1.5 rounded-xl border border-border/60 p-2.5">
             {[...accounts.values()].map((account) => (
-              <label key={account.id} className="flex gap-2 items-center text-sm">
+              <label key={account.id} className="flex gap-2 items-center text-sm py-0.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={createAccounts.has(account.id)}
@@ -1194,44 +1928,53 @@ export function OfficialKeysPage(): React.JSX.Element {
             ))}
           </div>
           <p className="text-xs text-muted-foreground">
-            每个账号生成一把Key。绑定实例或授权不可用的账号会失败；结果未知的请求不自动重试。
+            每个账号生成一把 Key。绑定实例或授权不可用的账号会失败；结果未知的请求不自动重试。
           </p>
-          <Button
-            disabled={busy || !createAccounts.size || !label.trim()}
-            onClick={() =>
-              void run(async () => {
-                setBatch(
-                  unwrap(await window.api.officialKeys.batchCreate([...createAccounts], label))
-                )
-                setCreateAccounts(null)
-              })
-            }
-          >
-            开始创建 {createAccounts.size} 把
-          </Button>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={busy} onClick={() => setCreateAccounts(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={busy || !createAccounts.size || !label.trim()}
+              onClick={() =>
+                void run(async () => {
+                  setBatch(
+                    unwrap(await window.api.officialKeys.batchCreate([...createAccounts], label))
+                  )
+                  setCreateAccounts(null)
+                })
+              }
+            >
+              开始创建 {createAccounts.size} 把
+            </Button>
+          </div>
         </Modal>
       )}
+
+      {/* 批量创建结果弹窗 */}
       {batch && (
         <Modal error={error} title="批量创建结果" onClose={closeBatch}>
-          <p className="text-sm">
+          <p className="text-sm font-medium tabular-nums">
             {batch.running ? '正在逐个创建…' : '任务已结束'} · 成功{' '}
             {batch.items.filter((item) => item.status === 'success').length}/{batch.items.length}
           </p>
           <div className="max-h-64 overflow-auto space-y-2">
             {batch.items.map((item) => (
-              <div key={item.accountId} className="border rounded p-2 text-xs">
-                <span>
+              <div key={item.accountId} className="border border-border/60 rounded-xl p-2.5 text-xs">
+                <span className="font-medium">
                   {maskEmail(accounts.get(item.accountId)?.email || '') || item.accountId} ·{' '}
                   {item.status}
                 </span>
                 {item.key && (
-                  <code className="block break-all mt-1">{mask('apiKey', item.key.rawKey)}</code>
+                  <code className="block break-all mt-1 px-2 py-1 rounded bg-muted/60">
+                    {mask('apiKey', item.key.rawKey)}
+                  </code>
                 )}
                 {item.error && <p className="text-destructive mt-1">{item.error}</p>}
               </div>
             ))}
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2 justify-end">
             {batch.running ? (
               <Button
                 variant="outline"
@@ -1268,7 +2011,7 @@ export function OfficialKeysPage(): React.JSX.Element {
                 void navigator.clipboard.writeText(createdText).catch(() => setError('复制失败'))
               }
             >
-              复制成功Key
+              复制成功 Key
             </Button>
             <Button
               disabled={busy || !createdText}
@@ -1280,7 +2023,7 @@ export function OfficialKeysPage(): React.JSX.Element {
                 })
               }
             >
-              添加到Key库
+              添加到 Key 库
             </Button>
           </div>
         </Modal>
@@ -1288,6 +2031,7 @@ export function OfficialKeysPage(): React.JSX.Element {
     </div>
   )
 }
+
 function Modal({
   title,
   children,
@@ -1299,23 +2043,34 @@ function Modal({
   onClose(): void
   error?: string
 }): React.JSX.Element {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
   return (
     <div
-      className="fixed inset-0 z-[70] bg-black/50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[70] bg-black/35 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
     >
-      <div className="bg-background border rounded-2xl w-full max-w-2xl shadow-xl max-h-[85vh] flex flex-col">
-        <header className="p-4 border-b flex justify-between items-center">
-          <h2 className="font-semibold">{title}</h2>
-          <Button size="icon" variant="ghost" onClick={onClose} aria-label="关闭">
+      <div className="bg-[var(--card-solid)] border border-border/80 rounded-2xl w-full max-w-2xl shadow-2xl max-h-[85vh] flex flex-col overflow-hidden">
+        <header className="px-5 py-3.5 border-b border-border/60 flex justify-between items-center">
+          <h2 className="font-semibold text-base tracking-tight">{title}</h2>
+          <Button size="icon" variant="ghost" className="h-8 w-8" onClick={onClose} aria-label="关闭">
             <X className="h-4 w-4" />
           </Button>
         </header>
-        <div className="p-4 space-y-3 overflow-auto">
+        <div className="p-5 space-y-3.5 overflow-auto">
           {error && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-xs text-destructive bg-destructive/10 rounded-xl px-3 py-2">
               {error}
             </p>
           )}

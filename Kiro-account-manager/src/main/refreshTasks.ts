@@ -65,16 +65,38 @@ function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
 }
 
 function summary(task: RefreshTaskRecord): RefreshTaskSummary {
-  const { results, ...value } = task
-  void results
-  return clone(value)
+  return {
+    id: task.id,
+    kind: task.kind,
+    trigger: task.trigger,
+    status: task.status,
+    startedAt: task.startedAt,
+    ...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
+    total: task.total,
+    completed: task.completed,
+    succeeded: task.succeeded,
+    failed: task.failed,
+    skipped: task.skipped,
+    ...(task.waitingUntil !== undefined ? { waitingUntil: task.waitingUntil } : {}),
+    throttle: { every: task.throttle.every, pauseSeconds: task.throttle.pauseSeconds },
+    ...(task.persistenceError !== undefined ? { persistenceError: task.persistenceError } : {})
+  }
 }
 
 function count(task: RefreshTaskRecord): void {
-  task.succeeded = task.results.filter((row) => row.status === 'success').length
-  task.failed = task.results.filter((row) => row.status === 'failed').length
-  task.skipped = task.results.filter((row) => row.status === 'skipped').length
-  task.completed = task.succeeded + task.failed + task.skipped
+  let succeeded = 0
+  let failed = 0
+  let skipped = 0
+  for (let i = 0; i < task.results.length; i++) {
+    const status = task.results[i].status
+    if (status === 'success') succeeded++
+    else if (status === 'failed') failed++
+    else if (status === 'skipped') skipped++
+  }
+  task.succeeded = succeeded
+  task.failed = failed
+  task.skipped = skipped
+  task.completed = succeeded + failed + skipped
 }
 
 /** Accept only the documented audit fields. Error text and credentials never enter storage. */
@@ -152,6 +174,7 @@ function restoreTask(input: unknown, now: number): RefreshTaskRecord | undefined
 export class RefreshTaskHandle {
   private readonly task: RefreshTaskRecord
   private readonly service: RefreshTaskService
+  private readonly rowById: Map<string, RefreshAccountResult>
   private readonly abort = new AbortController()
   private admission: Promise<unknown> = Promise.resolve()
   private readonly inFlight = new Set<string>()
@@ -162,6 +185,7 @@ export class RefreshTaskHandle {
   constructor(task: RefreshTaskRecord, service: RefreshTaskService) {
     this.task = task
     this.service = service
+    this.rowById = new Map(task.results.map((row) => [row.accountId, row]))
   }
   get id(): string {
     return this.task.id
@@ -175,7 +199,7 @@ export class RefreshTaskHandle {
 
   beforeAccount(accountId: string): Promise<boolean> {
     const work = this.admission.then(async () => {
-      const row = this.task.results.find((result) => result.accountId === accountId)
+      const row = this.rowById.get(accountId)
       if (!row || row.status !== 'pending' || this.finished || this.cancelled) return false
       const throttle = this.task.throttle
       if (throttle.every > 0 && this.admittedSincePause >= throttle.every) {
@@ -183,18 +207,19 @@ export class RefreshTaskHandle {
         if (this.cancelled || this.finished) return false
         this.task.status = 'waiting'
         this.task.waitingUntil = this.service.now() + throttle.pauseSeconds * 1000
-        this.service.changed(this.task)
+        this.service.changed(this.task, true)
         await this.service.sleep(throttle.pauseSeconds * 1000, this.abort.signal)
         this.task.waitingUntil = undefined
         if (this.cancelled || this.finished) return false
         this.admittedSincePause = 0
       }
+      const statusChanged = this.task.status !== 'running'
       this.task.status = 'running'
       row.status = 'running'
       row.startedAt = this.service.now()
       this.admittedSincePause++
       this.inFlight.add(accountId)
-      this.service.changed(this.task)
+      this.service.changed(this.task, statusChanged)
       return true
     })
     this.admission = work.catch(() => undefined)
@@ -213,13 +238,13 @@ export class RefreshTaskHandle {
       !['success', 'failed', 'skipped'].includes(status)
     )
       return
-    const row = this.task.results.find((result) => result.accountId === accountId)!
+    const row = this.rowById.get(accountId)!
     row[step] = status
     if (reason && reasons.has(reason)) row.reason = reason
   }
 
   skipAccount(accountId: string, reason: RefreshReason = 'account-busy'): void {
-    const row = this.task.results.find((result) => result.accountId === accountId)
+    const row = this.rowById.get(accountId)
     if (!row || this.finished || !['pending', 'running'].includes(row.status)) return
     row.status = 'skipped'
     row.token = row.token === 'pending' ? 'skipped' : row.token
@@ -227,13 +252,14 @@ export class RefreshTaskHandle {
     row.reason = reasons.has(reason) ? reason : 'unexpected-error'
     row.finishedAt = this.service.now()
     this.release(accountId)
-    count(this.task)
+    this.task.skipped++
+    this.task.completed++
     this.service.changed(this.task)
   }
 
   finishAccount(accountId: string): void {
     if (!this.inFlight.has(accountId)) return
-    const row = this.task.results.find((result) => result.accountId === accountId)!
+    const row = this.rowById.get(accountId)!
     if (row.token === 'pending')
       row.token = this.task.kind !== 'token-refresh' ? 'skipped' : 'failed'
     if (row.usage === 'pending') row.usage = 'skipped'
@@ -246,7 +272,10 @@ export class RefreshTaskHandle {
     if (row.status === 'failed' && !row.reason) row.reason = 'unexpected-error'
     row.finishedAt = this.service.now()
     this.release(accountId)
-    count(this.task)
+    if (row.status === 'success') this.task.succeeded++
+    else if (row.status === 'failed') this.task.failed++
+    else this.task.skipped++
+    this.task.completed++
     this.service.changed(this.task)
   }
 
@@ -265,7 +294,7 @@ export class RefreshTaskHandle {
     this.drainWaiters.clear()
     this.task.status = 'stopping'
     this.task.waitingUntil = undefined
-    this.service.changed(this.task)
+    this.service.changed(this.task, true)
   }
 
   /** Call from the batch's finally, after in-flight refreshes have persisted their credentials. */
@@ -304,14 +333,16 @@ export class RefreshTaskService {
   private records: RefreshTaskRecord[] = []
   private active?: RefreshTaskHandle
   private saveTimer?: ReturnType<typeof setTimeout>
+  private emitTimer?: ReturnType<typeof setTimeout>
+  private pendingEmitTask?: RefreshTaskRecord
 
   constructor(store: RefreshTaskStore, options: RefreshTaskServiceOptions = {}) {
     this.store = store
     this.options = options
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? sleep
-    this.maxTasks = Math.min(200, Math.max(1, options.maxTasks ?? 100))
-    this.maxResults = Math.min(100000, Math.max(1, options.maxResults ?? 30000))
+    this.maxTasks = Math.min(200, Math.max(1, options.maxTasks ?? 50))
+    this.maxResults = Math.min(100000, Math.max(1, options.maxResults ?? 15000))
   }
 
   private load(): void {
@@ -410,9 +441,10 @@ export class RefreshTaskService {
     }
   }
 
-  /** Coalesce a batch's progress writes; the terminal state is flushed synchronously. */
-  changed(task: RefreshTaskRecord): void {
+  /** Coalesce a batch's progress writes and IPC broadcasts; state transitions and terminal states flush immediately. */
+  changed(task: RefreshTaskRecord, immediateEmit = false): void {
     if (!this.saveTimer) {
+      // SecureStore.set encrypts and fsyncs the entire store twice; keep periodic checkpoints coarse.
       this.saveTimer = setTimeout(() => {
         this.saveTimer = undefined
         const saved = this.flush()
@@ -420,14 +452,37 @@ export class RefreshTaskService {
           task.persistenceError = true
           this.emit(task)
         }
-      }, 250)
+      }, 3000)
       this.saveTimer.unref?.()
     }
-    this.emit(task)
+    if (immediateEmit) {
+      if (this.emitTimer) {
+        clearTimeout(this.emitTimer)
+        this.emitTimer = undefined
+        this.pendingEmitTask = undefined
+      }
+      this.emit(task)
+      return
+    }
+    this.pendingEmitTask = task
+    if (!this.emitTimer) {
+      this.emitTimer = setTimeout(() => {
+        this.emitTimer = undefined
+        const next = this.pendingEmitTask
+        this.pendingEmitTask = undefined
+        if (next) this.emit(next)
+      }, 150)
+      this.emitTimer.unref?.()
+    }
   }
 
   finished(task: RefreshTaskRecord): void {
     this.active = undefined
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer)
+      this.emitTimer = undefined
+      this.pendingEmitTask = undefined
+    }
     task.persistenceError = undefined
     if (!this.flush()) task.persistenceError = true
     this.emit(task)

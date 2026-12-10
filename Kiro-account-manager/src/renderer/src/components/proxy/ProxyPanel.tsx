@@ -86,6 +86,13 @@ interface ProxyConfig {
   // 多账号轮询范围（与 main/proxy/types.ts 保持一致）
   multiAccountSelectionMode?: 'all' | 'groups'
   multiAccountGroupIds?: string[]
+  // 官方 API Key 上游配置
+  upstreamSource?: 'oauth' | 'apiKey'
+  officialKeySelectionMode?: 'all' | 'groups' | 'specific'
+  officialKeyIds?: string[]
+  officialKeyGroupIds?: string[]
+  hostedWebSearch?: boolean
+  hostedWebSearchMaxCalls?: number
   modelMappings?: ModelMappingRule[]
   // Agent 模式 + Steering
   agentMode?: 'vibe' | 'spec'
@@ -1109,7 +1116,7 @@ export function ProxyPanel() {
       </Card>
 
       {/* v1.8 反代安全 / 可观测设置（独立卡片，可折叠） */}
-      <OfficialUpstreamSettings />
+      <OfficialUpstreamSettings onUpdated={() => void fetchStatus()} />
       <KeyGatewayPanel />
       <ProxySecurityPanel
         config={config as unknown as Parameters<typeof ProxySecurityPanel>[0]['config']}

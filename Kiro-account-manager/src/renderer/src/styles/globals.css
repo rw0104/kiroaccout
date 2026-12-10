@@ -1031,3 +1031,35 @@ html[data-window-active='false'] .ambient-bg::after {
   mix-blend-mode: overlay;
   border-radius: inherit;
 }
+
+/* ==================== Apple Fluid & Accessibility Fallbacks ==================== */
+@media (prefers-reduced-motion: reduce) {
+  .ambient-bg::before,
+  .ambient-bg::after,
+  .breathe-glow {
+    animation: none !important;
+  }
+  .hover-lift:hover {
+    transform: none !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .page-hero,
+  .glass-card,
+  .glass-card-strong,
+  .glass-toolbar {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background-color: var(--card-solid) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .page-hero,
+  .glass-card,
+  .glass-card-strong {
+    background-color: var(--card-solid) !important;
+    border-color: color-mix(in srgb, var(--color-foreground) 28%, transparent) !important;
+  }
+}
