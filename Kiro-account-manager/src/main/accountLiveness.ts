@@ -16,11 +16,14 @@ const MAX_TRACE = 256 * 1024
 const MAX_EVENTS = 256
 const validId = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)
+const validOfficialKeyId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value)
 export function validateLivenessSource(value: unknown): LivenessSource {
   const source = value as Partial<LivenessSource> | null
-  if (!source || !['account', 'official-key'].includes(source.kind ?? '') || !validId(source.id))
+  const idOk = source?.kind === 'official-key' ? validOfficialKeyId(source.id) : validId(source?.id)
+  if (!source || !['account', 'official-key'].includes(source.kind ?? '') || !idOk)
     throw new Error('Invalid liveness source')
-  return { kind: source.kind!, id: source.id }
+  return { kind: source.kind!, id: source.id! }
 }
 
 /** Exact secrets and sensitive fields are removed before diagnostics cross IPC. */

@@ -112,16 +112,30 @@ export function AccountLivenessPanel({
 
   useEffect(() => {
     let stale = false
-    if (kind === 'official-key')
+    if (kind === 'official-key') {
       void window.api.officialKeys
         .list()
         .then((result) => {
-          if (!stale && result.success) setKeys(result.data.keys.filter((key) => key.enabled))
-          else if (!stale && !result.success) setError(result.error)
+          if (stale) return
+          if (result.success) {
+            const enabled = result.data.keys.filter((key) => key.enabled)
+            setKeys(enabled)
+            setSelectedId((prev) =>
+              prev && enabled.some((key) => key.id === prev) ? prev : (enabled[0]?.id ?? '')
+            )
+          } else {
+            setError(result.error)
+          }
         })
         .catch(() => {
           if (!stale) setError(isEn ? 'Could not load API Keys.' : '无法读取 API Key 列表。')
         })
+    } else {
+      const currentAccounts = useAccountsStore.getState().accounts
+      setSelectedId((prev) =>
+        prev && currentAccounts.has(prev) ? prev : (currentAccounts.keys().next().value ?? '')
+      )
+    }
     return () => {
       stale = true
     }

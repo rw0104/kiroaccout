@@ -4,6 +4,9 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { RefreshTaskService } from '../../src/main/refreshTasks.ts'
+import { OfficialKeysService, OfficialKeyError } from '../../src/main/officialApiKeys.ts'
+import { OutboundAuditService } from '../../src/main/outboundAudit.ts'
+import { registerAccountLivenessIpc } from '../../src/main/ipc/accountLiveness.ts'
 import { syncOfficialKeyPool, sourceAllowsAccount } from '../../src/main/proxy/officialKeyPool.ts'
 import { summarizeOfficialKeyQuota, daysUntilQuotaReset } from '../../src/shared/officialKeyQuota.ts'
 import type { OfficialKeySummary } from '../../src/shared/officialApiKeys.ts'
@@ -200,4 +203,194 @@ test('summarizeOfficialKeyQuota aggregates enabled totals, trial/add-on remainin
   assert.equal(overview.addOnRemaining, 40)
   assert.equal(daysUntilQuotaReset('2026-12-20T00:00:00Z', Date.parse('2026-12-10T00:00:00Z')), 10)
   assert.equal(daysUntilQuotaReset(undefined), undefined)
+})
+
+test('OfficialKeysService refresh commits quota and usage history in a single setMany write and persists across reload', async () => {
+  const storeData = new Map<string, unknown>()
+  let setCalls = 0
+  let setManyCalls = 0
+  const service = new OfficialKeysService({
+    store: {
+      get: (k) => structuredClone(storeData.get(k)),
+      set: (k, v) => {
+        setCalls++
+        storeData.set(k, structuredClone(v))
+      },
+      setMany: (entries) => {
+        setManyCalls++
+        for (const [k, v] of Object.entries(entries)) {
+          storeData.set(k, structuredClone(v))
+        }
+      }
+    },
+    withAccount: async () => {
+      throw new Error('not needed')
+    },
+    now: () => 1796600000000,
+    uuid: () => 'key-atomic-1',
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          usageBreakdownList: [
+            { resourceType: 'CREDIT', currentUsageWithPrecision: 12.5, usageLimitWithPrecision: 500 }
+          ],
+          subscriptionInfo: { subscriptionTitle: 'KIRO PRO' }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+  })
+
+  service.import('ksk_SYNTHETIC_ATOMIC_WRITE_KEY_001', 'us-east-1')
+  assert.equal(setCalls, 1)
+  setCalls = 0
+  setManyCalls = 0
+
+  const refreshed = await service.refresh('key-atomic-1')
+  assert.equal(refreshed.usage?.current, 12.5)
+  assert.equal(refreshed.usage?.limit, 500)
+  assert.equal(setManyCalls, 1, 'refresh should coalesce key library and usage history into 1 setMany write')
+  assert.equal(setCalls, 0, 'refresh should not perform separate set writes when setMany is available')
+
+  const reloaded = service.list().keys[0]
+  assert.equal(reloaded.usage?.current, 12.5)
+  assert.equal(reloaded.usage?.limit, 500)
+  assert.equal(reloaded.status, 'active')
+  assert.equal(service.history({ accountId: 'key-atomic-1' }).length, 1)
+})
+
+test('OfficialKeysService models supports defaultModel fallback and allowlisted error diagnostics', async () => {
+  const storeData = new Map<string, unknown>()
+  let mode: 'default-only' | 'denied' = 'default-only'
+  const service = new OfficialKeysService({
+    store: {
+      get: (k) => structuredClone(storeData.get(k)),
+      set: (k, v) => {
+        storeData.set(k, structuredClone(v))
+      }
+    },
+    withAccount: async () => {
+      throw new Error('not needed')
+    },
+    now: () => 1796600000000,
+    uuid: () => 'key-models-1',
+    fetch: async () => {
+      if (mode === 'default-only') {
+        return new Response(
+          JSON.stringify({
+            defaultModel: {
+              modelId: 'claude-sonnet-4.5',
+              modelName: 'Claude Sonnet 4.5',
+              description: 'Default'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      return new Response(JSON.stringify({ message: 'SECRET_UPSTREAM_BODY_DO_NOT_LEAK' }), {
+        status: 403,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-amzn-errortype': 'com.amazon.kiro.controlplane#AccessDeniedException:http://internal'
+        }
+      })
+    }
+  })
+
+  service.import('ksk_SYNTHETIC_MODELS_KEY_001', 'us-east-1')
+  const models = await service.models('key-models-1')
+  assert.deepEqual(
+    models.map((m) => m.id),
+    ['claude-sonnet-4.5']
+  )
+
+  mode = 'denied'
+  await assert.rejects(
+    () => service.models('key-models-1'),
+    (error: unknown) => {
+      assert.ok(error instanceof OfficialKeyError)
+      assert.match(error.message, /HTTP 403 \[AccessDeniedException\]/)
+      assert.doesNotMatch(error.message, /SECRET_UPSTREAM_BODY/)
+      return true
+    }
+  )
+})
+
+test('liveness:models IPC surfaces safe OfficialKeyError diagnostics instead of hiding them', async () => {
+  const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>()
+  registerAccountLivenessIpc({
+    ipc: {
+      handle: (channel, listener) => {
+        handlers.set(channel, listener as (...args: unknown[]) => Promise<unknown>)
+      }
+    },
+    trusted: () => {},
+    ready: async () => {},
+    service: {
+      models: async () => {
+        throw new OfficialKeyError('http_401', '官方服务返回 HTTP 401 [UnauthorizedException]。请检查 Key 是否有效以及所选区域是否正确。')
+      },
+      run: async () => {
+        throw new Error('unused')
+      },
+      cancel: () => false,
+      cancelOwner: () => {}
+    } as unknown as Parameters<typeof registerAccountLivenessIpc>[0]['service']
+  })
+
+  const handler = handlers.get('liveness:models')!
+  const result = (await handler({}, { kind: 'official-key', id: 'key-1' })) as {
+    success: boolean
+    error?: string
+  }
+  assert.equal(result.success, false)
+  assert.match(result.error || '', /HTTP 401 \[UnauthorizedException\]/)
+})
+
+test('OutboundAuditService skips clean flushes and bounds retained entries to 2000', () => {
+  const saved = new Map<string, unknown>()
+  let writes = 0
+  const service = new OutboundAuditService(
+    {
+      get: (k) => saved.get(k),
+      set: (k, v) => {
+        writes++
+        saved.set(k, v)
+      }
+    },
+    () => 1800000000000
+  )
+  service.flush()
+  assert.equal(writes, 0, 'clean flush must not rewrite SecureStore')
+  for (let i = 0; i < 2300; i++) {
+    service.record(`https://host-${i % 10}.example.invalid/p`, 'GET', 200, 5, 'fetch')
+  }
+  assert.equal(service.query().total, 2000)
+  service.dispose()
+  assert.equal(writes, 1)
+  service.flush()
+  assert.equal(writes, 1, 'second flush after dispose must remain a no-op')
+})
+
+test('main/index.ts batches flushStoreWrites via setMany and lazily initializes proxy-get-models', () => {
+  const indexSource = readFileSync(new URL('../../src/main/index.ts', import.meta.url), 'utf8')
+  const flushStart = indexSource.indexOf('function flushStoreWrites()')
+  const flushEnd = indexSource.indexOf('let trayMenuTimer', flushStart)
+  assert.ok(flushStart > 0 && flushEnd > flushStart)
+  const flushBlock = indexSource.slice(flushStart, flushEnd)
+  assert.match(flushBlock, /store\.setMany\(/)
+  assert.doesNotMatch(flushBlock, /store\.set\(key, value\)/)
+
+  const modelsStart = indexSource.indexOf("ipcMain.handle('proxy-get-models'")
+  const modelsEnd = indexSource.indexOf("ipcMain.handle('proxy-configure-clients'", modelsStart)
+  assert.ok(modelsStart > 0 && modelsEnd > modelsStart)
+  const modelsBlock = indexSource.slice(modelsStart, modelsEnd)
+  assert.match(modelsBlock, /initProxyServer\(\)/)
+  assert.match(modelsBlock, /synchronizeOfficialKeys\(\)/)
+})
+
+test('globals.css avoids continuous idle GPU burn from 80px blur animations and rotating conic borders', () => {
+  const css = readFileSync(new URL('../../src/renderer/src/styles/globals.css', import.meta.url), 'utf8')
+  assert.doesNotMatch(css, /animation:\s*ambient-float-a/)
+  assert.doesNotMatch(css, /animation:\s*rotate-gradient/)
+  assert.doesNotMatch(css, /filter:\s*blur\((?:80|100)px\)/)
 })

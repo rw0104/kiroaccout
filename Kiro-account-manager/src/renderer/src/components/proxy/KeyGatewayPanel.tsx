@@ -174,6 +174,9 @@ export function KeyGatewayPanel(): React.JSX.Element {
                 <option key={key.id} value={key.id}>
                   {maskAccountField('nickname', key.name, privacy, privacyFields)} ·{' '}
                   {maskAccountField('apiKey', key.prefix, privacy, privacyFields)}… · {key.region}
+                  {key.usage
+                    ? ` · 剩 ${Math.max(0, key.usage.limit - key.usage.current).toFixed(1)}`
+                    : ''}
                 </option>
               ))}
             </select>

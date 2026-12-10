@@ -564,7 +564,12 @@ export function ProxyPanel() {
               {isRefreshingModels ? <Loader2 className="h-4 w-4 animate-spin" /> : refreshSuccess ? <Check className="h-4 w-4 text-success" /> : <RefreshCw className="h-4 w-4" />}
               {isRefreshingModels ? (isEn ? 'Refreshing...' : '刷新中...') : refreshSuccess ? (isEn ? 'Refreshed!' : '已刷新') : (isEn ? 'Refresh Models' : '刷新模型')}
             </Button>
-            <Button onClick={() => setShowModelsDialog(true)} variant="outline" className="gap-2" disabled={!isRunning}>
+            <Button
+              onClick={() => setShowModelsDialog(true)}
+              variant="outline"
+              className="gap-2"
+              disabled={!isRunning && availableCount === 0 && config.upstreamSource !== 'apiKey'}
+            >
               <Cpu className="h-4 w-4" />
               {isEn ? 'View Models' : '查看模型'}
             </Button>

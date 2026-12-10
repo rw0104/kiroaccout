@@ -333,7 +333,7 @@ class ProxyLogStore {
 
   private scheduleSave(): void {
     if (!this.initialized || this.saveTimer) return
-    this.saveTimer = setTimeout(() => { this.saveTimer = null; void this.save() }, 30000)
+    this.saveTimer = setTimeout(() => { this.saveTimer = null; void this.save() }, 60000)
   }
 
   save(): Promise<void> {

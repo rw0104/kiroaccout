@@ -28,7 +28,10 @@ import {
   CheckCircle2,
   Sparkles,
   Loader2,
-  Gauge
+  Gauge,
+  Cpu,
+  Brain,
+  Database
 } from 'lucide-react'
 import { Button, Badge } from '../ui'
 import { useAccountsStore } from '@/store/accounts'
@@ -52,11 +55,19 @@ import type {
   OfficialKeyRefreshSettings
 } from '../../../../shared/officialApiKeys'
 import type { KeyGatewayStatus } from '../../../../shared/keyGateway'
+import type { AccountModelInfo } from '../../../../shared/modelCatalog'
 import {
   COMMON_OFFICIAL_KEY_REGIONS,
   daysUntilQuotaReset,
   summarizeOfficialKeyQuota
 } from '../../../../shared/officialKeyQuota'
+
+function formatTokenCount(tokens?: number | null): string {
+  if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) return '—'
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`
+  return String(tokens)
+}
 
 interface ProxyStatusSnapshot {
   running: boolean
@@ -79,6 +90,8 @@ const date = (value?: number): string => (value ? new Date(value).toLocaleString
 
 export function OfficialKeysPage(): React.JSX.Element {
   const lastRefreshVersion = useRef('')
+  const listSeqRef = useRef(0)
+  const modelsSeqRef = useRef(0)
   const accounts = useAccountsStore((state) => state.accounts)
   const privacy = useAccountsStore((state) => state.privacyMode)
   const maskEmail = useAccountsStore((state) => state.maskEmail)
@@ -108,6 +121,11 @@ export function OfficialKeysPage(): React.JSX.Element {
   const [label, setLabel] = useState('Kiro Manager')
   const [batch, setBatch] = useState<OfficialKeyBatch | null>(null)
   const [testTarget, setTestTarget] = useState<{ id?: string; ids?: string[] } | null>(null)
+  const [modelsTarget, setModelsTarget] = useState<OfficialKeySummary | null>(null)
+  const [keyModels, setKeyModels] = useState<AccountModelInfo[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState('')
+  const [copiedModelId, setCopiedModelId] = useState('')
   const [historyId, setHistoryId] = useState('')
   const [refreshState, setRefreshState] = useState<OfficialKeyRefreshState | null>(null)
   const [refreshDraft, setRefreshDraft] = useState<OfficialKeyRefreshSettings | null>(null)
@@ -143,7 +161,10 @@ export function OfficialKeysPage(): React.JSX.Element {
   const scroller = useRef<HTMLDivElement>(null)
 
   const fetchList = useCallback(async (): Promise<void> => {
+    const seq = ++listSeqRef.current
     const result = unwrap(await window.api.officialKeys.list())
+    // 防止较早发起、较晚返回的旧列表请求覆盖刚刚刷新出的最新额度
+    if (seq !== listSeqRef.current) return
     setKeys(result.keys)
     setGroups(result.groups)
     setSelected(
@@ -167,6 +188,7 @@ export function OfficialKeysPage(): React.JSX.Element {
 
   useEffect(() => {
     let active = true
+    const seq = ++listSeqRef.current
     void Promise.all([
       window.api.officialKeys.list(),
       window.api.officialKeys.refreshState(),
@@ -176,8 +198,10 @@ export function OfficialKeysPage(): React.JSX.Element {
       .then(([listRes, refRes, gwRes, proxyRes]) => {
         if (!active) return
         if (listRes.success) {
-          setKeys(listRes.data.keys)
-          setGroups(listRes.data.groups)
+          if (seq === listSeqRef.current) {
+            setKeys(listRes.data.keys)
+            setGroups(listRes.data.groups)
+          }
         } else {
           setError(listRes.error)
         }
@@ -530,6 +554,8 @@ export function OfficialKeysPage(): React.JSX.Element {
     try {
       const result = await window.api.officialKeys.refresh(id)
       if (result.success) {
+        // 递增列表版本号，确保任何在途旧 list() 响应不会回滚刚写入的额度
+        listSeqRef.current++
         setKeys((prev) => prev.map((item) => (item.id === id ? result.data : item)))
         setMessage(`已更新「${mask('nickname', result.data.name)}」的最新额度`)
       } else {
@@ -589,6 +615,30 @@ export function OfficialKeysPage(): React.JSX.Element {
   const openTest = (key: OfficialKeySummary): void => {
     setTestTarget({ id: key.id })
   }
+
+  const loadKeyModels = useCallback(async (key: OfficialKeySummary): Promise<void> => {
+    const seq = ++modelsSeqRef.current
+    setModelsTarget(key)
+    setModelsLoading(true)
+    setModelsError('')
+    setCopiedModelId('')
+    try {
+      const result = await window.api.officialKeys.models(key.id)
+      if (seq !== modelsSeqRef.current) return
+      if (result.success) {
+        setKeyModels(result.data)
+      } else {
+        setKeyModels([])
+        setModelsError(result.error || '无法读取此 Key 的可用模型目录。')
+      }
+    } catch (e) {
+      if (seq !== modelsSeqRef.current) return
+      setKeyModels([])
+      setModelsError(e instanceof Error ? e.message : '读取可用模型目录失败。')
+    } finally {
+      if (seq === modelsSeqRef.current) setModelsLoading(false)
+    }
+  }, [])
 
   const changeGroup = (id: string): void => {
     void run(async () => {
@@ -763,6 +813,11 @@ export function OfficialKeysPage(): React.JSX.Element {
                   <span className="text-[11px] px-1.5 py-0.2 rounded-md bg-muted text-muted-foreground">
                     {usedPercent.toFixed(1)}%
                   </span>
+                  {key.status === 'error' && (
+                    <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-amber-500/12 text-amber-700 dark:text-amber-300">
+                      上次快照
+                    </span>
+                  )}
                 </>
               ) : (
                 <span className="flex items-center gap-2">
@@ -948,6 +1003,17 @@ export function OfficialKeysPage(): React.JSX.Element {
                 <RefreshCw className="h-3 w-3" />
               )}
               {isRefreshingThis ? '查询中' : '刷新'}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={busy}
+              onClick={() => void loadKeyModels(key)}
+              title="查看此 Key 可使用的模型列表"
+            >
+              <Cpu className="h-3 w-3" />
+              模型
             </Button>
             <Button
               size="sm"
@@ -2028,6 +2094,7 @@ export function OfficialKeysPage(): React.JSX.Element {
                   const existingIds = new Set(keys.map((item) => item.id))
                   const result = unwrap(await window.api.officialKeys.import(importText, region))
                   const latest = unwrap(await window.api.officialKeys.list())
+                  listSeqRef.current++
                   setKeys(latest.keys)
                   setGroups(latest.groups)
                   const addedIds = latest.keys
@@ -2109,7 +2176,8 @@ export function OfficialKeysPage(): React.JSX.Element {
               disabled={busy}
               onClick={() =>
                 void run(async () => {
-                  unwrap(
+                  const originalRegion = keys.find((item) => item.id === editKey.id)?.region
+                  const updated = unwrap(
                     await window.api.officialKeys.update(editKey.id, {
                       name: editKey.name,
                       region: editKey.region,
@@ -2118,12 +2186,163 @@ export function OfficialKeysPage(): React.JSX.Element {
                   )
                   setEditKey(null)
                   await fetchList()
+                  // 若修改了区域，立即自动重新查询新区域的额度，避免额度短暂空白
+                  if (originalRegion && originalRegion !== updated.region) {
+                    void refreshSingleKey(updated.id)
+                  }
                 })
               }
             >
               保存更改
             </Button>
           </div>
+        </Modal>
+      )}
+
+      {/* Key 可用模型弹窗 */}
+      {modelsTarget && (
+        <Modal
+          title={`可用模型 · ${mask('nickname', modelsTarget.name)} (${modelsTarget.region})`}
+          onClose={() => {
+            modelsSeqRef.current++
+            setModelsTarget(null)
+            setKeyModels([])
+            setModelsError('')
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-xs text-muted-foreground tabular-nums">
+              <Badge variant="secondary" className="h-5 text-[11px]">
+                {modelsLoading ? '查询中…' : `共 ${keyModels.length} 个模型`}
+              </Badge>
+              <span className="font-mono">{mask('apiKey', modelsTarget.prefix)}…</span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              disabled={modelsLoading}
+              onClick={() => void loadKeyModels(modelsTarget)}
+            >
+              {modelsLoading ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3" />
+              )}
+              重新查询
+            </Button>
+          </div>
+
+          {modelsLoading && keyModels.length === 0 ? (
+            <div className="py-12 flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="h-6 w-6 animate-spin text-primary" />
+              <span>正在从 Kiro 官方接口读取此 Key 的可用模型…</span>
+            </div>
+          ) : modelsError ? (
+            <div className="rounded-xl border border-destructive/25 bg-destructive/8 p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-start gap-2 text-destructive">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span className="break-words">{modelsError}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => {
+                    const target = modelsTarget
+                    modelsSeqRef.current++
+                    setModelsTarget(null)
+                    setEditKey({ ...target })
+                  }}
+                >
+                  核对区域
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={() => void loadKeyModels(modelsTarget)}
+                >
+                  重试
+                </Button>
+              </div>
+            </div>
+          ) : keyModels.length === 0 ? (
+            <div className="py-10 text-center text-xs text-muted-foreground">
+              当前 Key 未返回可用模型，请确认 Key 归属区域与账号权限。
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-[55vh] overflow-auto pr-1">
+              {keyModels.map((model) => (
+                <div
+                  key={model.id}
+                  className="rounded-xl border border-border/60 bg-muted/25 px-3.5 py-2.5 space-y-1.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-semibold text-foreground">{model.name}</span>
+                        <code className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                          {model.id}
+                        </code>
+                        {model.rateMultiplier !== undefined && (
+                          <Badge variant="outline" className="h-5 px-1.5 text-[10px] tabular-nums">
+                            {model.rateMultiplier}x {model.rateUnit || 'credit'}
+                          </Badge>
+                        )}
+                      </div>
+                      {model.description && (
+                        <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
+                          {model.description}
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs shrink-0"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(model.id)
+                        setCopiedModelId(model.id)
+                        setTimeout(() => setCopiedModelId(''), 1500)
+                      }}
+                      title="复制模型 ID"
+                    >
+                      {copiedModelId === model.id ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </div>
+                  <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                    {(model.maxInputTokens || model.maxOutputTokens) && (
+                      <span className="px-1.5 py-0.5 rounded bg-background/70 border border-border/50">
+                        上下文 {formatTokenCount(model.maxInputTokens)} / 输出{' '}
+                        {formatTokenCount(model.maxOutputTokens)}
+                      </span>
+                    )}
+                    {model.supportsThinking && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-700 dark:text-violet-300 border border-violet-500/20">
+                        <Brain className="h-3 w-3" />
+                        Thinking
+                        {model.thinkingEfforts?.length
+                          ? ` (${model.thinkingEfforts.join('/')})`
+                          : ''}
+                      </span>
+                    )}
+                    {model.supportsPromptCaching && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                        <Database className="h-3 w-3" />
+                        Prompt Cache
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </Modal>
       )}
 

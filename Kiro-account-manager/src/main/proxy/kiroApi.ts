@@ -1276,15 +1276,29 @@ export async function fetchKiroModels(account: ProxyAccount, signal?: AbortSigna
   // trait. A failed later page must not become an apparently complete catalog.
   for (let page = 0; page < 10; page++) {
     throwIfAborted(signal)
-    const data = await requestControlPlane<{ models?: KiroModel[]; nextToken?: string }>(identity, 'ListAvailableModels', { nextToken }, {
+    const data = await requestControlPlane<{ models?: KiroModel[]; defaultModel?: KiroModel; nextToken?: string }>(identity, 'ListAvailableModels', { nextToken }, {
       signal,
       fetch: ((url, init) => fetchWithProxy(String(url), init, account)) as typeof fetch
     })
     throwIfAborted(signal)
-    if (!Array.isArray(data.models) || data.models.some(model => !model || typeof model !== 'object' || typeof model.modelId !== 'string' || !model.modelId.trim())) {
+    const hasModelsArray = Array.isArray(data.models)
+    const validDefault =
+      data.defaultModel &&
+      typeof data.defaultModel === 'object' &&
+      typeof data.defaultModel.modelId === 'string' &&
+      !!data.defaultModel.modelId.trim()
+    if (!hasModelsArray && !validDefault) {
       throw new Error('Kiro model catalog returned an invalid model list')
     }
-    allModels.push(...data.models)
+    if (hasModelsArray) {
+      if (data.models!.some(model => !model || typeof model !== 'object' || typeof model.modelId !== 'string' || !model.modelId.trim())) {
+        throw new Error('Kiro model catalog returned an invalid model list')
+      }
+      allModels.push(...data.models!)
+    }
+    if (validDefault && !allModels.some(model => model.modelId === data.defaultModel!.modelId)) {
+      allModels.push(data.defaultModel!)
+    }
     if (data.nextToken === undefined || data.nextToken === null || data.nextToken === '') return allModels
     if (typeof data.nextToken !== 'string' || seenTokens.has(data.nextToken)) throw new Error('Kiro model catalog returned invalid pagination')
     seenTokens.add(data.nextToken)

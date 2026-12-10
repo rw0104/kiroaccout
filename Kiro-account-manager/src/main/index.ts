@@ -354,10 +354,9 @@ function debouncedStoreSet(key: string, value: unknown): void {
 function flushStoreWrites(): void {
   storeFlushTimer = null
   if (!store || pendingStoreWrites.size === 0) return
-  for (const [key, value] of pendingStoreWrites) {
-    store.set(key, value)
-  }
+  const entries = Object.fromEntries(pendingStoreWrites)
   pendingStoreWrites.clear()
+  store.setMany(entries)
 }
 
 let trayMenuTimer: ReturnType<typeof setTimeout> | null = null
@@ -3142,7 +3141,11 @@ app.whenReady().then(async () => {
     accountExists: id => !!(store?.get('accountData') as { accounts?: Record<string, unknown> } | undefined)?.accounts?.[id]
   })
   officialKeysService = new OfficialKeysService({
-    store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) },
+    store: {
+      get: key => store?.get(key),
+      set: (key, value) => store!.set(key, value),
+      setMany: entries => store!.setMany(entries)
+    },
     withAccount: withManagedAccountIdentity,
     onChanged: () => proxyServer?.synchronizeOfficialKeys(),
     assertCanRemove: ids => { if (ids.some(id => keyGatewayService?.isUsingKey(id))) throw new Error('Key正在网关中使用，请先切换或停止网关。') },
@@ -6006,8 +6009,7 @@ app.whenReady().then(async () => {
       proxyServer.resetTotalTokens()
     }
     if (store) {
-      store.set('proxyInputTokens', 0)
-      store.set('proxyOutputTokens', 0)
+      store.setMany({ proxyInputTokens: 0, proxyOutputTokens: 0 })
     }
     return { success: true }
   })
@@ -6018,9 +6020,7 @@ app.whenReady().then(async () => {
       proxyServer.resetRequestStats()
     }
     if (store) {
-      store.set('proxyTotalRequests', 0)
-      store.set('proxySuccessRequests', 0)
-      store.set('proxyFailedRequests', 0)
+      store.setMany({ proxyTotalRequests: 0, proxySuccessRequests: 0, proxyFailedRequests: 0 })
     }
     return { success: true }
   })
@@ -6406,13 +6406,13 @@ app.whenReady().then(async () => {
     return { success: true }
   })
 
-  // IPC: 获取可用模型列表
+  // IPC: 获取可用模型列表（允许未启动反代服务时直接按当前上游源读取模型目录）
   ipcMain.handle('proxy-get-models', async () => {
-    if (!proxyServer) {
-      return { success: false, error: 'Proxy server not initialized', models: [] }
-    }
     try {
-      const result = await proxyServer.getAvailableModels()
+      await initStore()
+      const server = initProxyServer()
+      server.synchronizeOfficialKeys()
+      const result = await server.getAvailableModels()
       return { success: true, ...result }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to get models', models: [] }

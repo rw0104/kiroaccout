@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import type { IpcMain, IpcMainInvokeEvent } from 'electron'
 import type { LivenessRequest, LivenessSource } from '../../shared/accountLiveness'
 import type { AccountLivenessService } from '../accountLiveness'
+import { OfficialKeyError } from '../officialApiKeys'
+import { ControlPlaneError } from '../kiroControlPlane'
 
 export function registerAccountLivenessIpc(deps: {
   ipc: Pick<IpcMain, 'handle'>
@@ -34,7 +36,13 @@ export function registerAccountLivenessIpc(deps: {
     await deps.ready()
     try {
       return { success: true, models: await deps.service.models(source) }
-    } catch {
+    } catch (error) {
+      if (error instanceof OfficialKeyError || error instanceof ControlPlaneError) {
+        return { success: false, error: error.message }
+      }
+      if (error instanceof Error && (error.message === 'API Key 不存在或已停用。' || error.message === '模型查询已中止。')) {
+        return { success: false, error: error.message }
+      }
       return { success: false, error: '无法读取此来源的模型，请检查账户或 API Key 状态。' }
     }
   })

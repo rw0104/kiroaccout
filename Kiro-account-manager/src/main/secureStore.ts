@@ -367,7 +367,9 @@ export function openSecureStore(directory: string, secrets: SystemSecretStorage,
   const setMany = (entries: Record<string, unknown>): void => {
       if (!object(entries) || !Object.keys(entries).length || Object.keys(entries).length > 256 ||
           Object.keys(entries).some(name => !name || ['__proto__', 'constructor', 'prototype'].includes(name))) throw new SecureStoreError('安全存储字段无效。')
-      const next = clone({ ...values, ...entries })
+      // 仅深拷贝本次写入的 entries，避免每次写入都对整个多 MB 的 values 做一次无意义的 JSON 往返深拷贝
+      const clonedEntries = clone(entries)
+      const next = { ...values, ...clonedEntries }
       const encrypted = encode(next, key)
       // Authentication is checked before replacing a known-good generation.
       const previous = fs.readFileSync(filename, 'utf8')

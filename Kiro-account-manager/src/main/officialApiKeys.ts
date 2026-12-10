@@ -33,6 +33,7 @@ interface Library {
 export interface OfficialKeyStore {
   get(key: string): unknown
   set(key: string, value: unknown): void
+  setMany?(entries: Record<string, unknown>): void
 }
 export interface OfficialKeysDependencies {
   /** Must be the existing OS-protected SecureStore, never a plaintext electron-store. */
@@ -57,6 +58,25 @@ const obj = (value: unknown): value is Record<string, unknown> =>
 const text = (value: unknown, max = 256): value is string =>
   typeof value === 'string' && value.length <= max && !/[\p{Cc}]/u.test(value)
 const fingerprint = (key: string): string => createHash('sha256').update(key).digest('hex')
+const KNOWN_SERVICE_ERRORS: Record<string, string> = {
+  accessdeniedexception: 'AccessDeniedException',
+  unauthorizedexception: 'UnauthorizedException',
+  invalidtokenexception: 'InvalidTokenException',
+  expiredtokenexception: 'ExpiredTokenException',
+  unrecognizedclientexception: 'UnrecognizedClientException',
+  validationexception: 'ValidationException',
+  invalidrequestexception: 'InvalidRequestException',
+  throttlingexception: 'ThrottlingException',
+  accountsuspendedexception: 'AccountSuspendedException',
+  servicequotaexceededexception: 'ServiceQuotaExceededException',
+  internalserverexception: 'InternalServerException',
+  resourcenotfoundexception: 'ResourceNotFoundException'
+}
+function safeServiceErrorCode(header: string | null): string | undefined {
+  if (!header || header.length > 256) return undefined
+  const name = header.trim().split('#').at(-1)?.split(':')[0].toLowerCase() ?? ''
+  return Object.hasOwn(KNOWN_SERVICE_ERRORS, name) ? KNOWN_SERVICE_ERRORS[name] : undefined
+}
 const clone = <T>(value: T): T => structuredClone(value)
 const time = (value: unknown): number | undefined => {
   const normalized = normalizeUsageDate(value)
@@ -531,13 +551,15 @@ export class OfficialKeysService {
         redirect: 'error'
       })
       if (!response.ok) {
+        const serviceCode = safeServiceErrorCode(response.headers.get('x-amzn-errortype'))
+        const codeTag = serviceCode ? ` [${serviceCode}]` : ''
         void response.body?.cancel().catch(() => {})
         const uncertain = !!options.create && response.status >= 500
         throw new OfficialKeyError(
           uncertain ? 'creation_uncertain' : `http_${response.status}`,
           uncertain
             ? '创建结果未确认，请先查询官方Key列表后核对。'
-            : `官方服务返回 HTTP ${response.status}。${response.status === 401 ? '请检查 Key 是否有效以及所选区域是否正确。' : response.status === 403 ? '请检查 Key 区域、套餐、组织策略与访问权限。' : response.status === 402 ? '额度或Key数量已达到限制。' : response.status === 429 ? '请求频率受限，请稍后重试。' : '请检查凭证、区域与请求条件。'}`,
+            : `官方服务返回 HTTP ${response.status}${codeTag}。${response.status === 401 ? '请检查 Key 是否有效以及所选区域是否正确。' : response.status === 403 ? '请检查 Key 区域、套餐、组织策略与访问权限。' : response.status === 402 ? '额度或Key数量已达到限制。' : response.status === 429 ? '请求频率受限，请稍后重试。' : '请检查凭证、区域与请求条件。'}`,
           uncertain
         )
       }
@@ -627,11 +649,44 @@ export class OfficialKeysService {
         : text(subscription.subscriptionType)
           ? subscription.subscriptionType
           : undefined
-      this.save(library)
-      try {
-        this.historyService().recordSuccessfulUsage(id, current.usage, current.checkedAt)
-      } catch {
-        /* Accepted quota remains valid if history persistence fails. */
+      if (this.deps.store.setMany) {
+        // 合并官方 Key 额度与历史快照为单次原子写盘，避免每次刷新触发两次整库加密落盘
+        let nextHistory: unknown
+        let hasHistoryUpdate = false
+        try {
+          const stagedHistory = new AccountUsageHistoryService(
+            {
+              get: () => this.deps.store.get('officialKeyUsageHistory'),
+              set: (_key, value) => {
+                nextHistory = value
+                hasHistoryUpdate = true
+              }
+            },
+            {
+              now: this.now,
+              accountExists: (accountId) => library.keys.some((item) => item.id === accountId)
+            }
+          )
+          stagedHistory.recordSuccessfulUsage(id, current.usage, current.checkedAt)
+        } catch {
+          hasHistoryUpdate = false
+        }
+        if (hasHistoryUpdate) {
+          this.deps.store.setMany({
+            [STORE_KEY]: library,
+            officialKeyUsageHistory: nextHistory
+          })
+          this.deps.onChanged?.()
+        } else {
+          this.save(library)
+        }
+      } else {
+        this.save(library)
+        try {
+          this.historyService().recordSuccessfulUsage(id, current.usage, current.checkedAt)
+        } catch {
+          /* Accepted quota remains valid if history persistence fails. */
+        }
       }
       return summary(current)
     } catch (error) {
@@ -662,10 +717,19 @@ export class OfficialKeysService {
         signal
       })
       if (signal?.aborted) throw new OfficialKeyError('cancelled', '模型查询已中止。')
-      if (!obj(data) || !Array.isArray(data.models))
+      if (
+        !obj(data) ||
+        (!Array.isArray(data.models) && !(obj(data.defaultModel) && text(data.defaultModel.modelId)))
+      )
         throw new OfficialKeyError('invalid_response', '模型目录格式无效。')
-      for (const row of data.models)
-        if (obj(row) && text(row.modelId) && row.modelId) rows.push(row as unknown as KiroModel)
+      if (Array.isArray(data.models)) {
+        for (const row of data.models)
+          if (obj(row) && text(row.modelId) && row.modelId.trim())
+            rows.push(row as unknown as KiroModel)
+      }
+      if (obj(data.defaultModel) && text(data.defaultModel.modelId) && data.defaultModel.modelId.trim()) {
+        rows.push(data.defaultModel as unknown as KiroModel)
+      }
       nextToken =
         typeof data.nextToken === 'string' && data.nextToken.length <= 16384
           ? data.nextToken

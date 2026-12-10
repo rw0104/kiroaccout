@@ -236,7 +236,10 @@ export function OfficialUpstreamSettings({
                             {maskAccountField('apiKey', key.prefix, privacy, privacyFields)}…
                           </span>
                         </span>
-                        <span className="text-[11px] shrink-0">
+                        <span className="text-[11px] shrink-0 tabular-nums">
+                          {key.usage
+                            ? `剩 ${Math.max(0, key.usage.limit - key.usage.current).toFixed(1)} · `
+                            : ''}
                           {key.enabled ? key.region : '已停用'}
                         </span>
                       </label>

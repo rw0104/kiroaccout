@@ -707,8 +707,9 @@ body {
   inset: 0;
   padding: 2px; /* 这就是边框宽度 */
   border-radius: inherit; /* 跟随卡片圆角 (rounded-2xl = 24px) */
+  /* 静态多色渐变描边：避免 60fps @property --angle 旋转持续触发整卡重绘 */
   background: conic-gradient(
-    from var(--angle),
+    from 135deg,
     var(--color-primary),
     #f472b6,
     #c084fc,
@@ -726,7 +727,6 @@ body {
     linear-gradient(#fff 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
-  animation: rotate-gradient 3s linear infinite;
   pointer-events: none;
   z-index: 1; /* 浮在玻璃背景上方，确保始终可见 */
 }
@@ -785,11 +785,11 @@ body {
   -webkit-backdrop-filter: none;
 }
 
-/* 标准玻璃卡片 */
+/* 标准玻璃卡片（轻量级毛玻璃，避免多层 24px 实时模糊占用 GPU） */
 .glass-card {
   background-color: var(--glass-bg);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(8px) saturate(120%);
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
 }
@@ -797,8 +797,8 @@ body {
 /* 强玻璃 — 对话框/弹窗用（90% 近于不透明 + 轻磨砂 + 深阴影让弹窗浮起） */
 .glass-card-strong {
   background-color: var(--glass-bg-strong);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(130%);
+  -webkit-backdrop-filter: blur(12px) saturate(130%);
   border: 1px solid var(--glass-border-strong);
   box-shadow:
     0 0 0 1px rgba(15, 23, 42, 0.06),
@@ -823,16 +823,16 @@ body {
 /* 轻玻璃 — 二级容器/工具栏 */
 .glass-card-subtle {
   background-color: var(--glass-bg-subtle);
-  backdrop-filter: blur(16px) saturate(150%);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(6px) saturate(115%);
+  -webkit-backdrop-filter: blur(6px) saturate(115%);
   border: 1px solid var(--glass-border);
 }
 
 /* 悬浮侧边栏 */
 .glass-sidebar {
   background-color: var(--glass-bg);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(8px) saturate(120%);
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
 }
@@ -840,8 +840,8 @@ body {
 /* 顶部透明工具栏 */
 .glass-toolbar {
   background-color: var(--glass-bg-subtle);
-  backdrop-filter: blur(16px) saturate(150%);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(6px) saturate(115%);
+  -webkit-backdrop-filter: blur(6px) saturate(115%);
   border-bottom: 1px solid var(--glass-border);
 }
 
@@ -886,19 +886,7 @@ body {
   box-shadow: var(--glass-shadow-glow);
 }
 
-/* ==================== Ambient light 背景（主壳呼吸感） ==================== */
-
-@keyframes ambient-float-a {
-  0%, 100% { transform: translate(0, 0) scale(1); }
-  33%      { transform: translate(40px, -30px) scale(1.1); }
-  66%      { transform: translate(-30px, 40px) scale(0.95); }
-}
-
-@keyframes ambient-float-b {
-  0%, 100% { transform: translate(0, 0) scale(1); }
-  33%      { transform: translate(-50px, 30px) scale(1.05); }
-  66%      { transform: translate(30px, -40px) scale(0.9); }
-}
+/* ==================== Ambient light 背景（静态柔和径向光晕，零待机 GPU 消耗） ==================== */
 
 .ambient-bg {
   position: relative;
@@ -909,34 +897,29 @@ body {
   content: '';
   position: absolute;
   border-radius: 50%;
-  filter: blur(80px);
   pointer-events: none;
   z-index: 0;
-  opacity: 0.45;
+  opacity: 0.42;
 }
 .ambient-bg::before {
-  width: 640px;
-  height: 640px;
-  /* 主题主色 blob - 左上 */
-  background: radial-gradient(circle, color-mix(in srgb, var(--gradient-from) 38%, transparent) 0%, transparent 70%);
-  top: -240px;
-  left: -160px;
-  animation: ambient-float-a 22s ease-in-out infinite;
+  width: 720px;
+  height: 720px;
+  /* 主题主色 blob - 左上（纯径向渐变实现柔和散射，无需 80px filter blur + 无限位移） */
+  background: radial-gradient(circle, color-mix(in srgb, var(--gradient-from) 26%, transparent) 0%, color-mix(in srgb, var(--gradient-from) 10%, transparent) 42%, transparent 72%);
+  top: -260px;
+  left: -180px;
 }
 .ambient-bg::after {
-  width: 560px;
-  height: 560px;
+  width: 640px;
+  height: 640px;
   /* 主题辅色 blob - 右下 */
-  background: radial-gradient(circle, color-mix(in srgb, var(--gradient-to) 34%, transparent) 0%, transparent 70%);
-  bottom: -240px;
-  right: -160px;
-  animation: ambient-float-b 26s ease-in-out infinite;
-  animation-delay: -8s;
+  background: radial-gradient(circle, color-mix(in srgb, var(--gradient-to) 24%, transparent) 0%, color-mix(in srgb, var(--gradient-to) 9%, transparent) 42%, transparent 72%);
+  bottom: -260px;
+  right: -180px;
 }
 .dark .ambient-bg::before,
 .dark .ambient-bg::after {
-  opacity: 0.22;
-  filter: blur(100px);
+  opacity: 0.2;
 }
 /* Native hide/minimize is separate from document.hidden when background
    business timers remain enabled. Release decoration layers while in the tray. */
@@ -951,17 +934,9 @@ html[data-window-active='false'] .ambient-bg::after {
   z-index: 1;
 }
 
-/* ==================== 呼吸辉光（用于强调元素） ==================== */
-@keyframes breathe-glow {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(91, 140, 255, 0);
-  }
-  50% {
-    box-shadow: 0 0 0 6px rgba(91, 140, 255, 0.15), 0 0 24px rgba(91, 140, 255, 0.25);
-  }
-}
+/* ==================== 静态强调辉光（零待机 GPU 重绘） ==================== */
 .breathe-glow {
-  animation: breathe-glow 3s ease-in-out infinite;
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.14), 0 0 18px rgba(91, 140, 255, 0.16);
 }
 
 /* ==================== Page Hero（统一的页面顶部视觉容器） ==================== */
@@ -970,14 +945,14 @@ html[data-window-active='false'] .ambient-bg::after {
   overflow: hidden;
   border-radius: 1.5rem; /* 24px */
   background-color: var(--glass-bg-strong);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(8px) saturate(120%);
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
   border: 1px solid var(--glass-border);
   box-shadow: var(--glass-shadow);
 }
 
 /* ==================== Page Surface（主页面内容区背景装饰） ==================== */
-/* 给 main 容器内部加微弱的彩色光晕，让玻璃卡片有色彩可穿透 */
+/* 给 main 容器内部加微弱的静态彩色光晕，无需 100px filter blur */
 .page-surface {
   position: relative;
   isolation: isolate;
@@ -986,13 +961,12 @@ html[data-window-active='false'] .ambient-bg::after {
 .page-surface::before {
   content: '';
   position: absolute;
-  width: 400px;
-  height: 400px;
+  width: 480px;
+  height: 480px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(91, 140, 255, 0.07) 0%, transparent 70%);
+  background: radial-gradient(circle, rgba(91, 140, 255, 0.08) 0%, rgba(91, 140, 255, 0.03) 45%, transparent 72%);
   top: -240px;
   right: -240px;
-  filter: blur(100px);
   pointer-events: none;
   z-index: 0;
 }
@@ -1000,13 +974,12 @@ html[data-window-active='false'] .ambient-bg::after {
 .page-surface::after {
   content: '';
   position: absolute;
-  width: 360px;
-  height: 360px;
+  width: 440px;
+  height: 440px;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(139, 92, 246, 0.05) 0%, transparent 70%);
+  background: radial-gradient(circle, rgba(139, 92, 246, 0.06) 0%, rgba(139, 92, 246, 0.02) 45%, transparent 72%);
   bottom: -220px;
   right: -180px;
-  filter: blur(100px);
   pointer-events: none;
   z-index: 0;
 }

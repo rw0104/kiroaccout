@@ -17,9 +17,9 @@ export interface LogPage {
   total: number
 }
 
-export const LOG_HISTORY_MAX_BYTES = 8 * 1024 * 1024
+export const LOG_HISTORY_MAX_BYTES = 4 * 1024 * 1024
 export const LOG_ENTRY_MAX_BYTES = 32 * 1024
-export const LOG_HISTORY_MAX_COUNT = 50000
+export const LOG_HISTORY_MAX_COUNT = 20000
 export const LOG_PAGE_MAX_BYTES = 512 * 1024
 export const LOG_PAGE_MAX_COUNT = 500
 

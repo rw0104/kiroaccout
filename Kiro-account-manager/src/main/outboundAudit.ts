@@ -8,10 +8,14 @@ let sink: ((url: string, method: string, status: number, durationMs: number, sou
 export function recordOutboundRequest(url: string, method: string, status: number, durationMs: number, source: Source): void {
   try { sink?.(url, method, status, durationMs, source) } catch { /* Observation never changes request behavior. */ }
 }
+const MAX_AUDIT_ENTRIES = 2000
+const AUDIT_FLUSH_DEBOUNCE_MS = 30000
+
 export class OutboundAuditService {
   private entries: OutboundEntry[] = []
   private sequence = 0
   private timer?: ReturnType<typeof setTimeout>
+  private dirty = false
   private storageError = false
   private readonly store: Store
   private readonly now: () => number
@@ -19,7 +23,7 @@ export class OutboundAuditService {
     this.store = store; this.now = now
     const raw = store.get('outboundAudit') as { version?: number; entries?: unknown[] } | undefined
     if (raw?.version === 1 && Array.isArray(raw.entries)) {
-      for (const value of raw.entries.slice(-10000)) {
+      for (const value of raw.entries.slice(-MAX_AUDIT_ENTRIES)) {
         const row = value as OutboundEntry
         if (!row || typeof row.hostname !== 'string' || !/^[a-z0-9.:[\]-]{1,253}$/i.test(row.hostname) ||
             !['fetch', 'http', 'browser', 'tls'].includes(row.source) || !Number.isFinite(row.timestamp) || !Number.isFinite(row.status) || !Number.isFinite(row.durationMs)) continue
@@ -36,8 +40,12 @@ export class OutboundAuditService {
       this.entries.push({ id: ++this.sequence, hostname: parsed.hostname.toLowerCase(), method: /^[A-Z]{1,12}$/.test(method) ? method : 'OTHER', source,
         timestamp, status: Number.isInteger(status) && status >= 100 && status <= 599 ? status : 0,
         durationMs: Number.isFinite(durationMs) ? Math.max(0, Math.round(durationMs)) : 0 })
-      this.entries = this.entries.filter(entry => entry.timestamp >= timestamp - 30 * 86400000).slice(-10000)
-      if (!this.timer) { this.timer = setTimeout(() => { this.timer = undefined; this.flush() }, 1000); this.timer.unref?.() }
+      const cutoff = timestamp - 30 * 86400000
+      if (this.entries.length > MAX_AUDIT_ENTRIES || (this.entries.length > 0 && this.entries[0].timestamp < cutoff)) {
+        this.entries = this.entries.filter(entry => entry.timestamp >= cutoff).slice(-MAX_AUDIT_ENTRIES)
+      }
+      this.dirty = true
+      if (!this.timer) { this.timer = setTimeout(() => { this.timer = undefined; this.flush() }, AUDIT_FLUSH_DEBOUNCE_MS); this.timer.unref?.() }
     } catch { /* Malformed URLs are not an audit entry. Never persist the original input. */ }
   }
   query(query: OutboundQuery = {}): { entries: OutboundEntry[]; domains: OutboundDomain[]; total: number; storageError: boolean } {
@@ -55,10 +63,14 @@ export class OutboundAuditService {
     return { entries: entries.map(entry => ({ ...entry })).reverse(), domains: [...domains.values()].sort((a, b) => b.count - a.count), total: entries.length, storageError: this.storageError }
   }
   clear(): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
     this.store.set('outboundAudit', { version: 1, entries: [] })
-    this.entries = []; this.storageError = false
+    this.entries = []; this.dirty = false; this.storageError = false
   }
-  flush(): void { try { this.store.set('outboundAudit', { version: 1, entries: this.entries }); this.storageError = false } catch { this.storageError = true } }
+  flush(): void {
+    if (!this.dirty) return
+    try { this.store.set('outboundAudit', { version: 1, entries: this.entries }); this.dirty = false; this.storageError = false } catch { this.storageError = true }
+  }
   dispose(): void { if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.flush() }
 }
 
