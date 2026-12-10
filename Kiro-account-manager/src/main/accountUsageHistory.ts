@@ -81,20 +81,53 @@ export class AccountUsageHistoryService {
 
   /** Called only after successful usage and credential-generation acceptance. Invalid observations are ignored. */
   recordSuccessfulUsage(accountId: string, usage: unknown, observedAt = this.now()): boolean {
-    if (!this.accountExists(accountId)) return false
-    const point = createAccountUsagePoint(accountId, usage, observedAt)
+    return this.recordSuccessfulUsageBatch([{ accountId, usage, observedAt }]) > 0
+  }
+
+  /**
+   * 批量写入多条额度观测点：仅执行 1 次 load、1 次 prune 与 1 次 store.set，
+   * 彻底消除批量刷新保存时 N 次整库克隆与双 fsync 写放大。
+   */
+  recordSuccessfulUsageBatch(
+    observations: ReadonlyArray<{ accountId: string; usage: unknown; observedAt?: number }>
+  ): number {
+    if (!observations.length) return 0
     const now = this.now()
-    if (!point || point.timestamp < now - this.retentionMs || point.timestamp > now + 300000)
-      return false
+    const validCandidates: AccountUsagePoint[] = []
+    for (const item of observations) {
+      if (!this.accountExists(item.accountId)) continue
+      const point = createAccountUsagePoint(item.accountId, item.usage, item.observedAt ?? now)
+      if (!point || point.timestamp < now - this.retentionMs || point.timestamp > now + 300000) {
+        continue
+      }
+      validCandidates.push(point)
+    }
+    if (!validCandidates.length) return 0
+
     const points = this.load()
-    const previous = points.filter((entry) => entry.accountId === accountId).at(-1)
-    // A delayed IPC result must not rewrite a newer observation at the same timestamp.
-    if (previous && previous.timestamp >= point.timestamp) return false
+    const latestByAccount = new Map<string, number>()
+    for (const entry of points) {
+      const prevTs = latestByAccount.get(entry.accountId)
+      if (prevTs === undefined || entry.timestamp > prevTs) {
+        latestByAccount.set(entry.accountId, entry.timestamp)
+      }
+    }
+
+    const accepted: AccountUsagePoint[] = []
+    for (const point of validCandidates) {
+      const prevTs = latestByAccount.get(point.accountId)
+      // A delayed IPC result must not rewrite a newer observation at the same timestamp.
+      if (prevTs !== undefined && prevTs >= point.timestamp) continue
+      latestByAccount.set(point.accountId, point.timestamp)
+      accepted.push(point)
+    }
+    if (!accepted.length) return 0
+
     this.store.set(ACCOUNT_USAGE_HISTORY_KEY, {
       version: 1,
-      points: this.prune([...points, point])
+      points: this.prune([...points, ...accepted])
     })
-    return true
+    return accepted.length
   }
 
   query(input: AccountUsageHistoryQuery): AccountUsagePoint[] {
@@ -114,6 +147,23 @@ export class AccountUsageHistoryService {
     const retained = points.filter((point) => point.accountId !== accountId)
     this.store.set(ACCOUNT_USAGE_HISTORY_KEY, { version: 1, points: retained })
     return points.length - retained.length
+  }
+
+  /** 批量清理多个已删除账号的历史记录（单次 load + 单次 store.set）。 */
+  removeAccounts(accountIds: readonly string[]): number {
+    if (!accountIds.length) return 0
+    const targetIds = new Set<string>()
+    for (const accountId of accountIds) {
+      if (!isHistoryAccountId(accountId)) throw new Error('Invalid account ID')
+      targetIds.add(accountId)
+    }
+    const points = this.load()
+    const retained = points.filter((point) => !targetIds.has(point.accountId))
+    const removed = points.length - retained.length
+    if (removed > 0) {
+      this.store.set(ACCOUNT_USAGE_HISTORY_KEY, { version: 1, points: retained })
+    }
+    return removed
   }
 
   clear(accountId: string): number {

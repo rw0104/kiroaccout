@@ -399,7 +399,6 @@ let autoSwitchTimer: ReturnType<typeof setInterval> | null = null
 // 定时自动保存定时器（防止数据丢失）
 let autoSaveTimer: ReturnType<typeof setInterval> | null = null
 const AUTO_SAVE_INTERVAL = 30 * 1000 // 每 30 秒自动保存一次
-let lastSaveHash = '' // 用于检测数据是否变化
 
 interface AccountsState {
   privacyFields: AccountPrivacyPreferences
@@ -2973,29 +2972,28 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
       clearInterval(autoSaveTimer)
     }
 
-    // 计算当前数据的哈希值
-    const computeHash = () => {
+    // 通过不可变引用比对检测状态变更，彻底避免每 30 秒全量 JSON.stringify 全部账号阻塞渲染线程
+    const captureRefs = () => {
       const { accounts, groups, tags, activeAccountId } = get()
-      return JSON.stringify({
-        accounts: Object.fromEntries(accounts),
-        groups: Object.fromEntries(groups),
-        tags: Object.fromEntries(tags),
-        activeAccountId
-      })
+      return { accounts, groups, tags, activeAccountId }
     }
 
-    // 初始化哈希值
-    lastSaveHash = computeHash()
+    let lastRefs = captureRefs()
 
     // 设置定时保存
     autoSaveTimer = setInterval(async () => {
-      const currentHash = computeHash()
-      
-      // 只有数据变化时才保存
-      if (currentHash !== lastSaveHash) {
+      const currentRefs = captureRefs()
+      const changed =
+        currentRefs.accounts !== lastRefs.accounts ||
+        currentRefs.groups !== lastRefs.groups ||
+        currentRefs.tags !== lastRefs.tags ||
+        currentRefs.activeAccountId !== lastRefs.activeAccountId
+
+      // 只有数据引用变化时才保存
+      if (changed) {
+        lastRefs = currentRefs
         console.log('[AutoSave] Data changed, saving...')
         await get().saveToStorage()
-        lastSaveHash = currentHash
         console.log('[AutoSave] Data saved successfully')
       }
     }, AUTO_SAVE_INTERVAL)

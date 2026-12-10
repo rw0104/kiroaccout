@@ -33,6 +33,8 @@ export class LegacyMigrationConflictError extends SecureStoreError {
 
 const MAIN = 'kiro-accounts.secure.json'
 const BACKUP = 'kiro-accounts.secure.backup'
+const COLD_MAIN = 'kiro-history.secure.json'
+const COLD_BACKUP = 'kiro-history.secure.backup'
 const KEY = 'kiro-accounts.key.enc'
 const MIGRATION_ARCHIVE = 'kiro-accounts.migration.enc'
 const LEGACY_FILES = ['kiro-accounts.json', 'kiro-accounts.backup.json'] as const
@@ -41,8 +43,16 @@ const RECOVERY_NAME = /^kiro-accounts\.(?:recovery|repair)-[a-f0-9]{64}\.enc$|^k
 const RECOVERY_STATE = '__legacyRecovery'
 export const ACCOUNT_BACKUP_NAME = 'kiro-accounts.backup.enc'
 export const ACCOUNT_BACKUP_STATE_NAME = 'kiro-accounts.backup.state.enc'
+/** 冷历史/审计数据键：自动分流到独立加密冷库，避免高频热凭据写入触发数十 MB 全库重写。 */
+export const COLD_STORE_KEYS: ReadonlySet<string> = new Set([
+  'accountUsageHistory',
+  'officialKeyUsageHistory',
+  'refreshTaskHistory',
+  'outboundAudit'
+])
 const PROTECTED_FILES = [MAIN, BACKUP, KEY, MIGRATION_ARCHIVE, ACCOUNT_BACKUP_NAME, ACCOUNT_BACKUP_STATE_NAME]
 const AAD = Buffer.from('kiro-account-manager/store/v1')
+const COLD_AAD = Buffer.from('kiro-account-manager/cold-store/v1')
 const MAX_BYTES = 64 * 1024 * 1024
 // A recovery envelope contains several base64-encoded generations, not one store.
 const MAX_RECOVERY_BYTES = 512 * 1024 * 1024
@@ -90,24 +100,24 @@ export function writeEncryptedFile(filename: string, bytes: Buffer | string): vo
   }
 }
 
-function encode(values: Record<string, unknown>, key: Buffer, maxBytes = MAX_BYTES / 2): string {
+function encode(values: Record<string, unknown>, key: Buffer, maxBytes = MAX_BYTES / 2, aad: Buffer = AAD): string {
   const iv = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
-  cipher.setAAD(AAD)
+  cipher.setAAD(aad)
   const content = JSON.stringify(values)
   if (Buffer.byteLength(content) > maxBytes) throw new SecureStoreError('安全存储数据过大，未保存。')
   const data = Buffer.concat([cipher.update(content, 'utf8'), cipher.final()])
   return JSON.stringify({ version: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') })
 }
 
-function decode(raw: string, key: Buffer): Record<string, unknown> {
+function decode(raw: string, key: Buffer, aad: Buffer = AAD): Record<string, unknown> {
   try {
     const doc: unknown = JSON.parse(raw)
     if (!object(doc) || doc.version !== 1 || typeof doc.iv !== 'string' || typeof doc.tag !== 'string' || typeof doc.data !== 'string') throw Error()
     const iv = Buffer.from(doc.iv, 'base64'), tag = Buffer.from(doc.tag, 'base64')
     if (iv.length !== 12 || tag.length !== 16) throw Error()
     const decipher = createDecipheriv('aes-256-gcm', key, iv)
-    decipher.setAAD(AAD); decipher.setAuthTag(tag)
+    decipher.setAAD(aad); decipher.setAuthTag(tag)
     const parsed: unknown = JSON.parse(Buffer.concat([decipher.update(Buffer.from(doc.data, 'base64')), decipher.final()]).toString('utf8'))
     if (!object(parsed)) throw Error()
     return parsed
@@ -364,23 +374,112 @@ export function openSecureStore(directory: string, secrets: SystemSecretStorage,
       try { fs.unlinkSync(legacy) } catch { throw new SecureStoreError('账户已安全迁移，但旧账户文件无法清理；请检查文件权限后重试。') }
     }
   }
+  const coldFilename = path.join(directory, COLD_MAIN)
+  const coldBackup = path.join(directory, COLD_BACKUP)
+  let coldValues: Record<string, unknown> = {}
+  let coldFileExists = false
+  const hasColdMain = regularFile(coldFilename)
+  const hasColdBackup = regularFile(coldBackup)
+  if (hasColdMain || hasColdBackup) {
+    try {
+      if (!hasColdMain) throw Error()
+      coldValues = decode(fs.readFileSync(coldFilename, 'utf8'), key, COLD_AAD)
+      coldFileExists = true
+    } catch {
+      if (!hasColdBackup) throw new SecureStoreError('冷历史安全存储损坏且无可用备份，未覆盖文件。')
+      const rawCold = fs.readFileSync(coldBackup, 'utf8')
+      coldValues = decode(rawCold, key, COLD_AAD)
+      writeEncryptedFile(coldFilename, rawCold)
+      coldFileExists = true
+    }
+  }
+
+  // 首次升级自动无损迁移：将冷历史键从热库迁出至独立冷库，瘦身热库体积
+  const migratedCold: Record<string, unknown> = {}
+  let hasColdInHot = false
+  for (const coldKey of COLD_STORE_KEYS) {
+    if (Object.hasOwn(values, coldKey)) {
+      hasColdInHot = true
+      if (!Object.hasOwn(coldValues, coldKey)) {
+        migratedCold[coldKey] = values[coldKey]
+      }
+    }
+  }
+  if (hasColdInHot) {
+    const nextCold = { ...coldValues, ...migratedCold }
+    const encryptedCold = encode(nextCold, key, MAX_BYTES / 2, COLD_AAD)
+    if (coldFileExists) {
+      const previousCold = fs.readFileSync(coldFilename, 'utf8')
+      decode(previousCold, key, COLD_AAD)
+      writeEncryptedFile(coldBackup, previousCold)
+    } else {
+      writeEncryptedFile(coldBackup, encryptedCold)
+    }
+    writeEncryptedFile(coldFilename, encryptedCold)
+    decode(fs.readFileSync(coldFilename, 'utf8'), key, COLD_AAD)
+    coldValues = nextCold
+    coldFileExists = true
+
+    const nextHot = { ...values }
+    for (const coldKey of COLD_STORE_KEYS) delete nextHot[coldKey]
+    const encryptedHot = encode(nextHot, key, MAX_BYTES / 2, AAD)
+    const previousHot = fs.readFileSync(filename, 'utf8')
+    decode(previousHot, key, AAD)
+    writeEncryptedFile(backup, previousHot)
+    writeEncryptedFile(filename, encryptedHot)
+    values = nextHot
+  }
+
   const setMany = (entries: Record<string, unknown>): void => {
       if (!object(entries) || !Object.keys(entries).length || Object.keys(entries).length > 256 ||
           Object.keys(entries).some(name => !name || ['__proto__', 'constructor', 'prototype'].includes(name))) throw new SecureStoreError('安全存储字段无效。')
       // 仅深拷贝本次写入的 entries，避免每次写入都对整个多 MB 的 values 做一次无意义的 JSON 往返深拷贝
       const clonedEntries = clone(entries)
-      const next = { ...values, ...clonedEntries }
-      const encrypted = encode(next, key)
-      // Authentication is checked before replacing a known-good generation.
-      const previous = fs.readFileSync(filename, 'utf8')
-      decode(previous, key)
-      writeEncryptedFile(backup, previous)
-      writeEncryptedFile(filename, encrypted)
-      values = next
+      const hotEntries: Record<string, unknown> = {}
+      const coldEntries: Record<string, unknown> = {}
+      for (const [entryKey, entryValue] of Object.entries(clonedEntries)) {
+        if (COLD_STORE_KEYS.has(entryKey)) coldEntries[entryKey] = entryValue
+        else hotEntries[entryKey] = entryValue
+      }
+      const hasHot = Object.keys(hotEntries).length > 0
+      const hasCold = Object.keys(coldEntries).length > 0
+
+      // 预先完成全部序列化与加密校验，任一校验失败时不修改任何磁盘文件
+      const nextHot = hasHot ? { ...values, ...hotEntries } : values
+      const nextCold = hasCold ? { ...coldValues, ...coldEntries } : coldValues
+      const encryptedHot = hasHot ? encode(nextHot, key, MAX_BYTES / 2, AAD) : undefined
+      const encryptedCold = hasCold ? encode(nextCold, key, MAX_BYTES / 2, COLD_AAD) : undefined
+
+      if (hasCold && encryptedCold !== undefined) {
+        if (coldFileExists) {
+          const previousCold = fs.readFileSync(coldFilename, 'utf8')
+          decode(previousCold, key, COLD_AAD)
+          writeEncryptedFile(coldBackup, previousCold)
+        } else {
+          writeEncryptedFile(coldBackup, encryptedCold)
+        }
+        writeEncryptedFile(coldFilename, encryptedCold)
+        coldValues = nextCold
+        coldFileExists = true
+      }
+
+      if (hasHot && encryptedHot !== undefined) {
+        // Authentication is checked before replacing a known-good generation.
+        const previous = fs.readFileSync(filename, 'utf8')
+        decode(previous, key, AAD)
+        writeEncryptedFile(backup, previous)
+        writeEncryptedFile(filename, encryptedHot)
+        values = nextHot
+      }
   }
   return {
     path: filename,
-    get(name, fallback) { return clone(Object.hasOwn(values, name) ? values[name] : fallback) },
+    get(name, fallback) {
+      if (COLD_STORE_KEYS.has(name)) {
+        return clone(Object.hasOwn(coldValues, name) ? coldValues[name] : fallback)
+      }
+      return clone(Object.hasOwn(values, name) ? values[name] : fallback)
+    },
     set(name, value) { setMany({ [name]: value }) },
     setMany
   }

@@ -188,6 +188,22 @@ export class TokenRefreshService {
     }
   }
 
+  /**
+   * 只读检查：判断该凭证在自动调度中是否已处于待确认锁定或失败冷却期。
+   * 不改变内部状态，也不绕过任何安全不变量，仅用于避免后台调度器每分钟空转提交。
+   */
+  isDeferredForAutomaticRefresh(input: Pick<AuthRefreshInput, 'kind' | 'refreshToken' | 'clientId' | 'clientSecret' | 'region'>): boolean {
+    if (!nonempty(input.refreshToken) || !['IdC', 'social'].includes(input.kind)) return false
+    const region = input.region || 'us-east-1'
+    if (input.kind === 'IdC' && (!nonempty(input.clientId) || !nonempty(input.clientSecret) || !/^[a-z]{2}(?:-[a-z]+){1,3}-\d+$/.test(region))) {
+      return false
+    }
+    const key = this.key({ ...input, region })
+    if (this.uncertainInputs.has(key)) return true
+    const cooldown = this.failureCooldowns.get(key)
+    return !!cooldown && this.now() < cooldown.until
+  }
+
   async refresh(input: AuthRefreshInput): Promise<AuthRefreshResult> {
     if (!nonempty(input.refreshToken) || !['IdC', 'social'].includes(input.kind)) return failure('invalid-input', '缺少有效刷新凭证，请重新登录')
     const region = input.region || 'us-east-1'
@@ -203,7 +219,15 @@ export class TokenRefreshService {
     input = { ...input, region }
     const key = this.key(input)
     const uncertain = this.uncertainInputs.get(key)
-    if (uncertain) return { ...uncertain, retryDeferred: true }
+    if (uncertain) {
+      return {
+        ...uncertain,
+        retryDeferred: true,
+        ...(input.manualRetry
+          ? { error: '上次刷新结果未确认，为防止凭证重放失效已本地锁定，请重新授权或同步最新凭证' }
+          : {})
+      }
+    }
     const replayMs = Math.max(0, this.deps.replayWindowMs ?? 15000)
     const now = this.now()
     for (const entry of this.lineages) if (!entry.task && now >= entry.retainUntil) this.drop(entry)

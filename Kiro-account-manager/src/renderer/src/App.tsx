@@ -42,8 +42,6 @@ function App(): React.JSX.Element {
     applyBackgroundRefreshResults,
     applyBackgroundCheckResults,
     flushSaveImmediately,
-    accounts,
-    activeAccountId,
     setActiveAccount,
     checkAndRefreshExpiringTokens,
     updateAccountStatus,
@@ -55,23 +53,22 @@ function App(): React.JSX.Element {
     applyBackgroundRefreshResults: state.applyBackgroundRefreshResults,
     applyBackgroundCheckResults: state.applyBackgroundCheckResults,
     flushSaveImmediately: state.flushSaveImmediately,
-    accounts: state.accounts,
-    activeAccountId: state.activeAccountId,
     setActiveAccount: state.setActiveAccount,
     checkAndRefreshExpiringTokens: state.checkAndRefreshExpiringTokens,
     updateAccountStatus: state.updateAccountStatus,
     updateAccount: state.updateAccount
   })))
 
-  // 切换到下一个可用账户
+  // 切换到下一个可用账户（直接读取最新 store，避免根组件订阅整个 accounts Map 导致批量刷新整树重渲染）
   const switchToNextAccount = useCallback(() => {
-    const activeAccounts = Array.from(accounts.values()).filter(acc => acc.status === 'active')
+    const { accounts: currentAccounts, activeAccountId: currentActiveId } = useAccountsStore.getState()
+    const activeAccounts = Array.from(currentAccounts.values()).filter(acc => acc.status === 'active')
     if (activeAccounts.length <= 1) return
 
-    const currentIndex = activeAccounts.findIndex(acc => acc.id === activeAccountId)
+    const currentIndex = activeAccounts.findIndex(acc => acc.id === currentActiveId)
     const nextIndex = (currentIndex + 1) % activeAccounts.length
     setActiveAccount(activeAccounts[nextIndex].id)
-  }, [accounts, activeAccountId, setActiveAccount])
+  }, [setActiveAccount])
 
   // 托盘信息防抖：账号 Map 频繁变更（后台刷新风暴）时合并 N 次 IPC 为 1 次
   const trayDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -186,10 +183,9 @@ function App(): React.JSX.Element {
     return () => window.removeEventListener('navigate-page', handler)
   }, [])
 
-  // 新增封禁账号 → 桌面通知（仅"新封禁"弹一次，去重 + 启动宽限期避免初次加载/批量刷新时刷屏）
+  // 新增封禁账号通知 + 托盘同步：通过 store.subscribe 旁路驱动，彻底避免根组件 <App /> 随 accounts 变更整树重渲染
   const bannedNotifyStartRef = useRef(Date.now())
   useEffect(() => {
-    if (typeof Notification === 'undefined') return
     const KEY = 'kiro-notified-banned-ids'
     let notifiedSet: Set<string>
     try {
@@ -198,35 +194,56 @@ function App(): React.JSX.Element {
       notifiedSet = new Set<string>()
     }
 
-    const currentBanned: string[] = []
-    const fresh: { email: string; nickname?: string }[] = []
-    for (const a of accounts.values()) {
-      if (isBannedAccountError(a.lastError)) {
-        currentBanned.push(a.id)
-        if (!notifiedSet.has(a.id)) fresh.push({ email: a.email, nickname: a.nickname })
+    const syncBannedNotifications = (currentAccounts: ReturnType<typeof useAccountsStore.getState>['accounts']): void => {
+      if (typeof Notification === 'undefined') return
+      const currentBanned: string[] = []
+      const fresh: { email: string; nickname?: string }[] = []
+      for (const a of currentAccounts.values()) {
+        if (isBannedAccountError(a.lastError)) {
+          currentBanned.push(a.id)
+          if (!notifiedSet.has(a.id)) fresh.push({ email: a.email, nickname: a.nickname })
+        }
+      }
+
+      // 启动后 8s 内只建立基线、不弹通知（覆盖异步加载 + 首次状态检查），之后才对新封禁弹窗
+      const inGracePeriod = Date.now() - bannedNotifyStartRef.current < 8000
+      if (!inGracePeriod && fresh.length > 0 && Notification.permission !== 'denied') {
+        const fire = (): void => {
+          const lang = useAccountsStore.getState().language
+          const isEn = lang === 'en' || (lang === 'auto' && !navigator.language.startsWith('zh'))
+          const title = fresh.length === 1
+            ? (isEn ? 'Account banned' : '账号被封禁')
+            : (isEn ? `${fresh.length} accounts banned` : `${fresh.length} 个账号被封禁`)
+          const names = fresh.slice(0, 3).map((a) => a.nickname || a.email)
+          const body = names.join('\n') + (fresh.length > 3 ? (isEn ? `\n+${fresh.length - 3} more` : `\n等 ${fresh.length} 个`) : '')
+          try { new Notification(title, { body }) } catch { /* ignore */ }
+        }
+        if (Notification.permission === 'granted') fire()
+        else void Notification.requestPermission().then((p) => { if (p === 'granted') fire() })
+      }
+
+      // 仅在集合真正变化时才写 localStorage，避免每次刷新批次重复同步落盘
+      const changed = currentBanned.length !== notifiedSet.size || currentBanned.some(id => !notifiedSet.has(id))
+      if (changed) {
+        notifiedSet = new Set(currentBanned)
+        try { localStorage.setItem(KEY, JSON.stringify(currentBanned)) } catch { /* ignore */ }
       }
     }
 
-    // 启动后 8s 内只建立基线、不弹通知（覆盖异步加载 + 首次状态检查），之后才对新封禁弹窗
-    const inGracePeriod = Date.now() - bannedNotifyStartRef.current < 8000
-    if (!inGracePeriod && fresh.length > 0 && Notification.permission !== 'denied') {
-      const fire = (): void => {
-        const lang = useAccountsStore.getState().language
-        const isEn = lang === 'en' || (lang === 'auto' && !navigator.language.startsWith('zh'))
-        const title = fresh.length === 1
-          ? (isEn ? 'Account banned' : '账号被封禁')
-          : (isEn ? `${fresh.length} accounts banned` : `${fresh.length} 个账号被封禁`)
-        const names = fresh.slice(0, 3).map((a) => a.nickname || a.email)
-        const body = names.join('\n') + (fresh.length > 3 ? (isEn ? `\n+${fresh.length - 3} more` : `\n等 ${fresh.length} 个`) : '')
-        try { new Notification(title, { body }) } catch { /* ignore */ }
-      }
-      if (Notification.permission === 'granted') fire()
-      else void Notification.requestPermission().then((p) => { if (p === 'granted') fire() })
-    }
+    // 首次挂载执行基线同步
+    const initial = useAccountsStore.getState()
+    syncBannedNotifications(initial.accounts)
+    updateTrayInfo()
 
-    // 持久化当前仍封禁的集合：已解封的移出（将来再次封禁可重新提醒），新封禁的记入避免重复弹
-    try { localStorage.setItem(KEY, JSON.stringify(currentBanned)) } catch { /* ignore */ }
-  }, [accounts])
+    return useAccountsStore.subscribe((state, prevState) => {
+      if (state.accounts !== prevState.accounts) {
+        syncBannedNotifications(state.accounts)
+      }
+      if (state.accounts !== prevState.accounts || state.activeAccountId !== prevState.activeAccountId) {
+        updateTrayInfo()
+      }
+    })
+  }, [updateTrayInfo])
 
   // 关闭/刷新前强制 flush 防抖中的待保存数据，防止数据丢失
   useEffect(() => {
@@ -237,11 +254,6 @@ function App(): React.JSX.Element {
       if (trayDebounceRef.current) clearTimeout(trayDebounceRef.current)
     }
   }, [flushSaveImmediately])
-
-  // 账户/激活变化时触发托盘更新（内部防抖 + 直接从 store 读取最新数据，避免 stale closure）
-  useEffect(() => {
-    updateTrayInfo()
-  }, [accounts, activeAccountId, updateTrayInfo])
 
   // 监听托盘刷新账户事件
   useEffect(() => {

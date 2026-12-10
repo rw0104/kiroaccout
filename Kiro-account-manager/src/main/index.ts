@@ -1060,7 +1060,6 @@ async function kiroApiRequest<T>(
   // 优先使用账户绑定的设备 ID，其次使用 K-Proxy 全局设备 ID
   const machineId = accountMachineId || getCurrentMachineId()
   const logTag = email || `token:${accessToken?.slice(-6) || '?'}`
-  console.log(`[Kiro API] ${operation} [${logTag}] ${idp} machineId=${machineId?.slice(0, 8) || 'none'}`)
   const agent = getKProxyAgent()
   
   // 使用 undici fetch 支持代理
@@ -1116,10 +1115,14 @@ async function kiroApiRequest<T>(
 
   const arrayBuffer = await response.arrayBuffer()
   const result = decode(Buffer.from(arrayBuffer)) as T
-  // 精简响应日志：一行摘要 + 完整数据放 data（ⓘ 展开）
+  // 精简响应日志：GetUserInfo 批量巡检频率极高且包含数十项 featureFlags，仅记录单行摘要，避免撑爆 proxy-logs.json
   const r = result as Record<string, unknown>
   const resSummary = r.email ? `${r.email} [${r.status || 'ok'}]` : `${response.status}`
-  console.log(`[Kiro API] ${operation} [${logTag}] → ${resSummary}`, result)
+  if (operation === 'GetUserInfo') {
+    console.log(`[Kiro API] ${operation} [${logTag}] → ${resSummary}`)
+  } else {
+    console.log(`[Kiro API] ${operation} [${logTag}] → ${resSummary}`, result)
+  }
   return result
 }
 
@@ -2123,11 +2126,12 @@ type BackgroundRefreshAccount = {
 }
 /** background-batch-refresh 的核心实现（由 IPC 与主进程调度器共用）。在 whenReady 中赋值。 */
 let backgroundBatchRefreshImpl:
-  | ((accounts: BackgroundRefreshAccount[], concurrency?: number, syncInfo?: boolean, trigger?: RefreshTaskTrigger) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }>)
+  | ((accounts: BackgroundRefreshAccount[], concurrency?: number, syncInfo?: boolean, trigger?: RefreshTaskTrigger) => Promise<{ success: boolean; completed: number; successCount: number; failedCount: number; skipped?: boolean }>)
   | null = null
 /** 正在刷新中的账号 ID 去重集合，渲染进程与主进程调度器共享，防止同一 refreshToken 被并发刷新。 */
 const poolRefreshInFlightIds = new Set<string>()
 let mainPoolRefreshTimer: NodeJS.Timeout | null = null
+let mainPoolRefreshRetryTimer: NodeJS.Timeout | null = null
 
 /** 主进程侧的封禁/挂起判定，镜像渲染进程的 isBannedAccountError */
 function isBannedAccountErrorMain(error?: string): boolean {
@@ -2195,6 +2199,14 @@ async function runMainPoolTokenRefreshTick(): Promise<void> {
       const expiresAt = creds.expiresAt
       // 只刷"即将过期/已过期"的；没有 expiresAt 的跳过（无从判断）
       if (!expiresAt || expiresAt - now > leadMs) continue
+      // 跳过已在共享续期服务中进入冷却期或待确认锁定的凭证，避免每分钟空转刷任务历史与日志
+      if (typeof tokenRefreshService !== 'undefined' && tokenRefreshService?.isDeferredForAutomaticRefresh?.({
+        kind: creds.authMethod === 'social' ? 'social' : 'IdC',
+        refreshToken: creds.refreshToken,
+        clientId: creds.clientId,
+        clientSecret: creds.clientSecret,
+        region: creds.region
+      })) continue
       toRefresh.push({
         id,
         idp: acc.idp,
@@ -2219,7 +2231,15 @@ async function runMainPoolTokenRefreshTick(): Promise<void> {
     if (toRefresh.length === 0) return
     console.log(`[MainPoolRefresh] ${toRefresh.length} token(s) expiring within ${Math.round(leadMs / 60000)}min, refreshing...`)
     // syncInfo=false：仅刷 token；用量/订阅等信息同步由渲染进程定时器负责，避免主进程跑重活
-    await backgroundBatchRefreshImpl(toRefresh, concurrency, false, 'automatic')
+    const batchResult = await backgroundBatchRefreshImpl(toRefresh, concurrency, false, 'automatic')
+    // 若因另一批次任务正在运行而被互斥跳过，8 秒后自动补跑一次，避免即将过期的 token 被静默延误整整一分钟
+    if (batchResult?.skipped && mainPoolRefreshTimer && typeof mainPoolRefreshRetryTimer !== 'undefined' && !mainPoolRefreshRetryTimer) {
+      mainPoolRefreshRetryTimer = setTimeout(() => {
+        mainPoolRefreshRetryTimer = null
+        void runMainPoolTokenRefreshTick()
+      }, 8_000)
+      mainPoolRefreshRetryTimer.unref?.()
+    }
   } catch (err) {
     console.warn('[MainPoolRefresh] tick failed:', err instanceof Error ? err.message : err)
   }
@@ -2239,6 +2259,10 @@ function stopMainPoolTokenRefresh(): void {
   if (mainPoolRefreshTimer) {
     clearInterval(mainPoolRefreshTimer)
     mainPoolRefreshTimer = null
+  }
+  if (typeof mainPoolRefreshRetryTimer !== 'undefined' && mainPoolRefreshRetryTimer) {
+    clearTimeout(mainPoolRefreshRetryTimer)
+    mainPoolRefreshRetryTimer = null
   }
 }
 
@@ -3138,9 +3162,17 @@ app.whenReady().then(async () => {
   registerLocalEndpointTesterIpc({ ipc: ipcMain, service: endpointTester,
     trusted: event => requireTrustedMainWindow(event, mainWindow, join(__dirname, '../renderer/index.html'), is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined) })
 
-  const usageHistory = (): AccountUsageHistoryService => new AccountUsageHistoryService(store!, {
-    accountExists: id => !!(store?.get('accountData') as { accounts?: Record<string, unknown> } | undefined)?.accounts?.[id]
-  })
+  const usageHistory = (knownAccounts?: Record<string, unknown>): AccountUsageHistoryService => {
+    let cachedAccounts = knownAccounts
+    return new AccountUsageHistoryService(store!, {
+      accountExists: id => {
+        if (!cachedAccounts) {
+          cachedAccounts = (store?.get('accountData') as { accounts?: Record<string, unknown> } | undefined)?.accounts ?? {}
+        }
+        return Object.hasOwn(cachedAccounts, id)
+      }
+    })
+  }
   officialKeysService = new OfficialKeysService({
     store: {
       get: key => store?.get(key),
@@ -3331,8 +3363,12 @@ app.whenReady().then(async () => {
         suspendedInstancePoolAccounts.delete(id)
         if (lastSwitchedAccountId === id) lastSwitchedAccountId = null
       }
-      if (action === 'purge') for (const id of ids) {
-        try { usageHistory().removeAccount(id) } catch { console.warn('[UsageHistory] Deleted account cleanup deferred') }
+      if (action === 'purge' && ids.length) {
+        try {
+          const history = usageHistory()
+          if (typeof history.removeAccounts === 'function') history.removeAccounts(ids)
+          else for (const id of ids) history.removeAccount(id)
+        } catch { console.warn('[UsageHistory] Deleted account cleanup deferred') }
       }
       void createBackup(data).catch(() => console.warn('[AccountTrash] Backup was not completed'))
     }
@@ -3347,8 +3383,11 @@ app.whenReady().then(async () => {
   const backupPlan = new BackupPlanService({
     directory: join(app.getPath('userData'), 'scheduled-backups'),
     store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) },
-    snapshot: () => Object.fromEntries(['accountData', 'officialApiKeys', 'officialKeyUsageHistory', 'officialKeyRefreshSettings', 'accountUsageHistory', 'refreshTaskHistory', 'refreshThrottle', 'proxyConfig', 'backupPlan', 'kiroDeviceIdBackup', 'kiroDeviceIdLastWrite', 'keyGatewaySettingsBackup', 'keyGatewayUsage']
-      .map(key => [key, store!.get(key)])),
+    snapshot: () => {
+      flushStoreWrites()
+      return Object.fromEntries(['accountData', 'officialApiKeys', 'officialKeyUsageHistory', 'officialKeyRefreshSettings', 'accountUsageHistory', 'refreshTaskHistory', 'refreshThrottle', 'proxyConfig', 'backupPlan', 'kiroDeviceIdBackup', 'kiroDeviceIdLastWrite', 'keyGatewaySettingsBackup', 'keyGatewayUsage']
+        .map(key => [key, store!.get(key)]))
+    },
     encrypt: json => {
       if (!systemEncryptionAvailable(safeStorage, process.platform)) throw new Error('安全存储不可用')
       return safeStorage.encryptString(json)
@@ -3367,7 +3406,10 @@ app.whenReady().then(async () => {
   backupPlan.start()
   app.on('will-quit', () => backupPlan.stop())
   const scheduledRestore = new ScheduledBackupRestoreService({
-    read: () => Object.fromEntries(SCHEDULED_RESTORE_KEYS.map(key => [key, store!.get(key)])),
+    read: () => {
+      flushStoreWrites()
+      return Object.fromEntries(SCHEDULED_RESTORE_KEYS.map(key => [key, store!.get(key)]))
+    },
     write: entries => store!.setMany(entries),
     assertIdle: () => {
       instanceAccountOwnership.assertCanRestoreLibrary()
@@ -3527,21 +3569,36 @@ app.whenReady().then(async () => {
       data = reconcileAccountTrashSnapshot(data, previousData)
       if (deleteAccountIds !== undefined) {
         if (updateRequestId !== undefined) throw new InstanceOwnershipError('invalid-ownership-state')
-        data = mergeInstanceOwnedAccountsForDeletion(data, store!.get('accountData'), store!.get('kiroInstances'), deleteAccountIds)
+        data = mergeInstanceOwnedAccountsForDeletion(data, previousData, store!.get('kiroInstances'), deleteAccountIds)
       } else {
         const merge = updateInstallSave?.senderId === event.sender.id && updateRequestId === updateInstallSave.requestId ? mergeInstanceOwnedAccountsForUpdate : mergeInstanceOwnedAccounts
-        data = merge(data, store!.get('accountData'), store!.get('kiroInstances'))
+        data = merge(data, previousData, store!.get('kiroInstances'))
       }
       store!.set('accountData', data)
       // Only a newly accepted usage observation is history; importing old metadata or editing a label is not.
-      for (const [id, account] of Object.entries((data as { accounts?: Record<string, any> }).accounts ?? {})) {
+      // 批量收集本轮变更观测点后一次性落盘，避免 90+ 账号逐条触发整库克隆与双 fsync 写放大
+      const nowMs = Date.now()
+      const savedAccounts = (data as { accounts?: Record<string, any> }).accounts ?? {}
+      const usageObservations: Array<{ accountId: string; usage: unknown; observedAt: number }> = []
+      for (const [id, account] of Object.entries(savedAccounts)) {
         const previous = previousData?.accounts?.[id]
         const observedAt = account.usage?.lastUpdated
         if (previous && account.status === 'active' && !account.lastCheckInconclusive && typeof observedAt === 'number' &&
-            observedAt > (previous.usage?.lastUpdated ?? 0) && observedAt >= Date.now() - 300000 && observedAt <= Date.now() + 300000) {
-          try { usageHistory().recordSuccessfulUsage(id, account.usage, observedAt) }
-          catch { console.warn('[UsageHistory] Observation could not be saved') }
+            observedAt > (previous.usage?.lastUpdated ?? 0) && observedAt >= nowMs - 300000 && observedAt <= nowMs + 300000) {
+          usageObservations.push({ accountId: id, usage: account.usage, observedAt })
         }
+      }
+      if (usageObservations.length) {
+        try {
+          const history = usageHistory(savedAccounts)
+          if (typeof history.recordSuccessfulUsageBatch === 'function') {
+            history.recordSuccessfulUsageBatch(usageObservations)
+          } else {
+            for (const obs of usageObservations) {
+              history.recordSuccessfulUsage(obs.accountId, obs.usage, obs.observedAt)
+            }
+          }
+        } catch { console.warn('[UsageHistory] Observation could not be saved') }
       }
       
       // 保存最后的数据（用于崩溃恢复）
@@ -3549,10 +3606,19 @@ app.whenReady().then(async () => {
 
       // Persist first. A deleted account must not remain usable by the proxy or
       // a suspended prelaunch snapshot after its visible row has been removed.
-      for (const accountId of deleteAccountIds ?? []) {
-        proxyServer?.getAccountPool().removeAccount(accountId)
-        suspendedInstancePoolAccounts.delete(accountId)
-        try { usageHistory().removeAccount(accountId) } catch { console.warn('[UsageHistory] Deleted account cleanup deferred') }
+      if (deleteAccountIds?.length) {
+        for (const accountId of deleteAccountIds) {
+          proxyServer?.getAccountPool().removeAccount(accountId)
+          suspendedInstancePoolAccounts.delete(accountId)
+        }
+        try {
+          const history = usageHistory(savedAccounts)
+          if (typeof history.removeAccounts === 'function') {
+            history.removeAccounts(deleteAccountIds)
+          } else {
+            for (const accountId of deleteAccountIds) history.removeAccount(accountId)
+          }
+        } catch { console.warn('[UsageHistory] Deleted account cleanup deferred') }
       }
       
       // 每次保存时也创建备份
@@ -4153,8 +4219,12 @@ app.whenReady().then(async () => {
   })
 
   const refreshTasks = new RefreshTaskService({
-    get: (key, fallback) => store?.get(key, fallback),
-    set: (key, value) => { if (!store) throw new Error('Store unavailable'); store.set(key, value) }
+    get: (key, fallback) => pendingStoreWrites.has(key) ? pendingStoreWrites.get(key) : store?.get(key, fallback),
+    set: (key, value) => {
+      if (!store) throw new Error('Store unavailable')
+      if (key === 'refreshTaskHistory') debouncedStoreSet(key, value)
+      else store.set(key, value)
+    }
   }, { onChange: task => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('refresh-task-changed', task) } })
   registerRefreshTaskIpc({
     ipc: ipcMain,
@@ -4162,7 +4232,7 @@ app.whenReady().then(async () => {
     ready: initStore, service: refreshTasks,
     saveDialog: options => dialog.showSaveDialog(mainWindow!, options)
   })
-  app.on('will-quit', () => { refreshTasks.flush() })
+  app.on('will-quit', () => { refreshTasks.flush(); flushStoreWrites() })
   const officialKeyRefresh = new OfficialKeyRefreshController({ keys: officialKeysService!, tasks: refreshTasks,
     store: { get: key => store?.get(key), set: (key, value) => store!.set(key, value) } })
   officialKeyRefresh.start()
@@ -4419,7 +4489,6 @@ app.whenReady().then(async () => {
                     overageLimit?: number | null
                   }
                 }
-                console.log(`[BackgroundRefresh] Account ${account.id} machineId: ${account.machineId || 'undefined'}`)
                 const rawUsage = await getUsageAndLimits(newAccessToken, idp, refreshedSocialProfileArn || existingProfileArn || resolvedBgProfileArn, account.machineId, region) as UsageResponse
                 
                 // 解析使用量数据
