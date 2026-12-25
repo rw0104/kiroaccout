@@ -2,6 +2,13 @@ import { lstat, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { GatewayClientInspection } from './keyGateway'
 
+// Keep gateway support independent of the Social login version.
+const GATEWAY_VERSIONS: readonly string[] = Object.freeze(['1.6.42', '1.7.76'])
+export const gatewayVersionsLabel = GATEWAY_VERSIONS.join('、')
+export function isVerifiedGatewayVersion(version: string): boolean {
+  return GATEWAY_VERSIONS.includes(version)
+}
+
 function hasCallWithStringArg(source: string, arg: string): boolean {
   for (const quote of ['"', "'"]) {
     const token = `(${quote}${arg}${quote})`
@@ -17,7 +24,7 @@ function hasCallWithStringArg(source: string, arg: string): boolean {
 /** The current official caller was verified, not just the presence of configuration labels. */
 export function supportsGatewayOverrides(version: string, source: string): boolean {
   return (
-    version === '1.6.42' &&
+    isVerifiedGatewayVersion(version) &&
     (source.includes('getConfiguration("codewhisperer.config")') ||
       source.includes("getConfiguration('codewhisperer.config')")) &&
     hasCallWithStringArg(source, 'krsEndpoints') &&
@@ -55,15 +62,15 @@ export async function inspectGatewayInstallation(appRoot: string): Promise<Gatew
     if (meta.name !== 'Kiro' || typeof meta.version !== 'string') throw new Error()
     // 版本未核验时直接返回，无需读取近 20MB 的 extension.js
     const supported =
-      meta.version === '1.6.42' &&
+      isVerifiedGatewayVersion(meta.version) &&
       supportsGatewayOverrides(meta.version, await readFile(filename, 'utf8'))
     const result: GatewayClientInspection = {
       version: meta.version,
       supportsEndpointOverrides: supported,
       reason: supported
         ? undefined
-        : meta.version !== '1.6.42'
-          ? `检测到 Kiro ${meta.version}，当前已核验网关版本为 1.6.42。`
+        : !isVerifiedGatewayVersion(meta.version)
+          ? `检测到 Kiro ${meta.version}，当前已核验网关版本为 ${gatewayVersionsLabel}。`
           : '当前安装尚未匹配已核验的Kiro网关调用实现。'
     }
     inspectionCache.set(normalizedRoot, { pkgKey, extKey, result })

@@ -169,7 +169,7 @@ export function KeyGatewayPanel(): React.JSX.Element {
           <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2 leading-relaxed">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
             <span>
-              检测到本机 Kiro IDE 当前未登录任何账号。桌面版 Kiro 1.6.42 须先登录任意账号（免费号或零额度号均可）才能进入主界面并由网关接管替换为官方 Key；若未登录，IDE 会停在 Sign in 页面。
+              未检测到本机 Kiro IDE 登录状态。请先在 IDE 中正常登录并进入主界面，再使用官方 Key 网关。
             </span>
           </div>
         )}

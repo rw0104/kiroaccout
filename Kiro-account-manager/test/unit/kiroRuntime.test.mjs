@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildRuntimeRequest, executeRuntimeRequest } from '../../src/main/proxy/kiroRuntime.ts'
+import pkg from '../../package.json' with { type: 'json' }
 
 const account = (over = {}) => ({ id: 'synthetic', email: 'synthetic@example.invalid', accessToken: 'FAKE_ACCESS', authMethod: 'IdC', provider: 'Enterprise', region: 'eu-west-1', ...over })
 const payload = () => ({ conversationState: { conversationId: 'synthetic-conversation', chatTriggerType: 'MANUAL', currentMessage: { userInputMessage: { content: 'Synthetic input', modelId: 'synthetic-model', origin: 'AI_EDITOR' } } }, inferenceConfig: { maxTokens: 7 }, additionalModelRequestFields: { thinking: { type: 'disabled' } } })
@@ -85,6 +86,8 @@ test('Spec-family modes use the official spectask wire value without mutating ca
 
 test('single-invocation Runtime requests report one actual attempt and no model fallback', () => {
   const request = buildRuntimeRequest(account(), payload())
+  assert.equal(request.headers['user-agent'], `kiroaccout/${pkg.version}`)
+  assert.equal(request.headers['x-amzn-codewhisperer-optout'], 'true')
   assert.equal(request.headers['amz-sdk-request'], 'attempt=1; max=1')
   assert.equal(request.headers['x-amzn-kiro-attempt'], '1;max=1')
   assert.equal(request.headers['x-amzn-kiro-fallback'], '0;max=0')
@@ -274,7 +277,38 @@ test('HTTP 401, 402, 403 and 429 never replay or expose raw error bodies', async
     assert.equal(result.errors[0].upstreamStatus, status)
     assert.equal(result.completions.length, 0)
     assert.doesNotMatch(result.errors[0].message, /FAKE_|example\.invalid|Auth error/)
-    if (status === 429) assert.equal(result.errors[0].retryAfterMs, 1500)
+    assert.equal(result.errors[0].retryAfterMs, status === 429 ? 1500 : undefined)
+  }
+})
+
+test('HTTP 429 preserves valid Kiro milliseconds and falls back to Retry-After without replay', async (t) => {
+  t.mock.method(Date, 'now', () => Date.UTC(2026, 11, 25, 12))
+  const vendor = 'x-amzn-kiro-ratelimit-retry-after'
+  for (const [headers, expected] of [
+    [{}, undefined],
+    [{ [vendor]: '  ' }, undefined],
+    [{ [vendor]: '0', 'Retry-After': '4' }, 0],
+    [{ [vendor]: '1250.5', 'Retry-After': '4' }, 1250.5],
+    [{ [vendor]: ' ', 'Retry-After': '4' }, 4000],
+    [{ [vendor]: '-1', 'Retry-After': '2' }, 2000],
+    [{ [vendor]: 'Infinity', 'Retry-After': '0' }, 0],
+    [{ [vendor]: '9007199254740992', 'Retry-After': '3' }, 3000],
+    [{ 'Retry-After': 'Fri, 25 Dec 2026 12:00:05 GMT' }, 5000],
+    [{ 'Retry-After': 'Friday, 25-Dec-26 12:00:05 GMT' }, 5000],
+    [{ 'Retry-After': 'Fri Dec 25 12:00:05 2026' }, 5000],
+    [{ 'Retry-After': 'Fri, 25 Dec 2026 11:59:00 GMT' }, 0],
+    ...['', '  ', '-1', '1.5', '1e3', '0x10', '9007199254741', 'not a date', 'Fri, 30 Feb 2026 12:00:00 GMT']
+      .map(value => [{ 'Retry-After': value }, undefined])
+  ]) {
+    let count = 0
+    const result = await run(null, { fetcher: async () => {
+      count++
+      return new Response(null, { status: 429, headers })
+    } })
+    assert.equal(count, 1)
+    assert.equal(result.errors.length, 1)
+    assert.equal(result.errors[0].retryAfterMs, expected, JSON.stringify(headers))
+    assert.equal(result.errors[0].retryable, false)
   }
 })
 

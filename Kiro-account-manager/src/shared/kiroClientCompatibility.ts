@@ -9,8 +9,8 @@ export const KIRO_LEGACY_IDENTITY = Object.freeze({
   subscription: '0.12.155'
 })
 
-/** Windows x64 stable IDE 1.6.42, kiro-authentication 1.1.1344 (2026-12-06). */
-export const KIRO_AUTH_CLIENT_VERSION = '1.6.42'
+/** Social auth contract verified with IDE 1.7.76, kiro-authentication 1.1.1565. */
+export const KIRO_AUTH_CLIENT_VERSION = '1.7.76'
 
 export function getKiroSocialUserAgent(machineId?: string): string {
   const id = machineId && /^[A-Za-z0-9-]{1,128}$/.test(machineId) ? machineId : 'UNDETERMINED_MACHINE_ID'

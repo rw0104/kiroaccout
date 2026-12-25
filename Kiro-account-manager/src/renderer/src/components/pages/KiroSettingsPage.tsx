@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { Card, CardContent, CardHeader, CardTitle, Button, Toggle, Select } from '../ui'
 import { useTranslation } from '@/hooks/useTranslation'
 import { SteeringEditor, McpServerEditor, KiroPermissionsSection } from '../kiro'
-import { isMcpCommandServer, type McpCommandServer, type KiroMemoryLocation, type KiroMemoryMode, type KiroSettingsTarget, type KiroSettingsTargetInfo } from '../../../../shared/kiroSettings'
+import { isMcpCommandServer, type McpCommandServer, type KiroSettingsCapabilities, type KiroMemoryMode, type KiroSettingsTarget, type KiroSettingsTargetInfo } from '../../../../shared/kiroSettings'
 import type { KiroPermissionsState } from '../../../../shared/kiroPermissions'
 import type { KiroManagedInstanceView } from '../../../../shared/kiroInstances'
 import { 
@@ -28,6 +28,7 @@ interface KiroSettings {
   memory: KiroMemoryMode
   workflowsEnabled: boolean
   codeReviewEnabled: boolean
+  autoCompactionThreshold: string
   agentAutonomy: string
   modelSelection: string
   enableDebugLogs: boolean
@@ -78,6 +79,7 @@ const defaultSettings: KiroSettings = {
   memory: 'off',
   workflowsEnabled: false,
   codeReviewEnabled: false,
+  autoCompactionThreshold: '',
   agentAutonomy: 'Autopilot',
   modelSelection: '',
   enableDebugLogs: false,
@@ -118,8 +120,8 @@ const mcpOptionsEn = [
 ]
 
 export function KiroSettingsPage() {
-  const [memoryLocation, setMemoryLocation] = useState<KiroMemoryLocation>('unknown')
-  const [reviewerSupported, setReviewerSupported] = useState(false)
+  const [capabilities, setCapabilities] = useState<Partial<KiroSettingsCapabilities>>({})
+  const { memoryLocation, reviewerSupported, tabAutocompleteSupported, compactionSupported } = capabilities
   const [settings, setSettings] = useState<KiroSettings>(defaultSettings)
   const baselineRef = useRef<KiroSettings>(defaultSettings)
   const [targetValue, setTargetValue] = useState('default')
@@ -165,6 +167,9 @@ export function KiroSettingsPage() {
   const autonomyOptions = isEn ? autonomyOptionsEn : autonomyOptionsZh
   const mcpOptions = isEn ? mcpOptionsEn : mcpOptionsZh
   const isDefaultTarget = targetValue === 'default'
+  // Keep intermediate text (e.g. "45.") intact. Only a deliberately empty input resets the override.
+  const threshold = settings.autoCompactionThreshold.trim()
+  const invalidThreshold = threshold !== '' && (!/^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(threshold) || Number(threshold) > 80)
   const dirty = Object.keys(settings).some(key =>
     JSON.stringify(settings[key as keyof KiroSettings]) !== JSON.stringify(baselineRef.current[key as keyof KiroSettings])
   )
@@ -210,8 +215,7 @@ export function KiroSettingsPage() {
     targetRef.current = nextTarget
     setTargetValue(value)
     setLoaded(false)
-    setMemoryLocation('unknown')
-    setReviewerSupported(false)
+    setCapabilities({})
     setLoading(true)
     setSaved(false)
     setError(null)
@@ -258,22 +262,29 @@ export function KiroSettingsPage() {
       const result = await window.api.getKiroSettings(target)
       if (requestId !== requestRef.current) return
       if (result.error || !result.settings) {
-        setMemoryLocation('unknown')
-        setReviewerSupported(false)
+        setCapabilities({})
         setError(result.error || (isEn ? 'Failed to load Kiro settings' : '加载 Kiro 设置失败'))
         setSettings(defaultSettings)
         setMcpConfig({ mcpServers: {} })
         setSteeringFiles([])
         return
       }
-      setMemoryLocation(result.memoryLocation ?? 'unknown')
-      setReviewerSupported(result.reviewerSupported === true)
+      setCapabilities({
+        memoryLocation: result.memoryLocation,
+        reviewerSupported: result.reviewerSupported === true,
+        tabAutocompleteSupported: result.tabAutocompleteSupported === true,
+        compactionSupported: result.compactionSupported === true
+      })
       {
         // 过滤掉 undefined 值，避免覆盖默认值
         const filteredSettings = Object.fromEntries(
           Object.entries(result.settings).filter(([, v]) => v !== undefined)
         ) as Partial<KiroSettings>
-        const loadedSettings = { ...defaultSettings, ...filteredSettings }
+        const loadedSettings = {
+          ...defaultSettings,
+          ...filteredSettings,
+          autoCompactionThreshold: String(result.settings.autoCompactionThreshold ?? '')
+        }
         baselineRef.current = loadedSettings
         setSettings(loadedSettings)
       }
@@ -449,16 +460,20 @@ export function KiroSettingsPage() {
   }
 
   const saveSettings = async () => {
-    if (!loaded || loading || savingRef.current || !dirty) return
+    if (!loaded || loading || savingRef.current || !dirty || invalidThreshold) return
     const target = { ...targetRef.current }
     const requestId = requestRef.current
     const nextSettings = { ...settings }
     if (settings.ignoreFiles !== baselineRef.current.ignoreFiles) {
       nextSettings.ignoreFiles = settings.ignoreFiles.filter(name => name.trim().length > 0)
     }
-    const patch = Object.fromEntries(Object.entries(nextSettings).filter(([key, value]) =>
+    const patch: Record<string, unknown> = Object.fromEntries(Object.entries(nextSettings).filter(([key, value]) =>
       JSON.stringify(value) !== JSON.stringify(baselineRef.current[key as keyof KiroSettings])
     ))
+    if (Object.hasOwn(patch, 'autoCompactionThreshold')) {
+      patch.autoCompactionThreshold = threshold === '' ? null : Number(threshold)
+      nextSettings.autoCompactionThreshold = String(patch.autoCompactionThreshold ?? '')
+    }
     savingRef.current = true
     setSaving(true)
     setSaved(false)
@@ -673,7 +688,7 @@ export function KiroSettingsPage() {
               <ExternalLink className="h-4 w-4 mr-2" />
               {isEn ? 'Open File' : '打开设置文件'}
             </Button>
-            <Button size="sm" onClick={saveSettings} disabled={saving || loading || !loaded || !dirty}>
+            <Button size="sm" onClick={saveSettings} disabled={saving || loading || !loaded || !dirty || invalidThreshold}>
               <Save className="h-4 w-4 mr-2" />
               {saving ? (isEn ? 'Saving...' : '保存中...') : (isEn ? 'Save' : '保存设置')}
             </Button>
@@ -893,6 +908,37 @@ export function KiroSettingsPage() {
               </div>
             </div>
 
+            {compactionSupported && (
+              <div className="flex flex-wrap items-center justify-between gap-4 border-t pt-4">
+                <div className="min-w-[220px] flex-1">
+                  <label htmlFor="kiro-compaction-threshold" className="font-medium">{isEn ? 'Auto-compaction threshold' : '自动压缩阈值'}</label>
+                  <p id="kiro-compaction-hint" className="text-sm text-muted-foreground mt-1">{isEn
+                    ? 'Kiro compacts new or reopened chats at this context usage (0–80%). Leave blank for the model default. Zero keeps compaction enabled.'
+                    : '上下文用量达到设定比例（0–80%）时自动压缩。留空使用模型默认值，填 0 仍会压缩。保存后对新建或重新打开的会话生效。'}</p>
+                  {invalidThreshold && <p role="alert" className="text-sm text-destructive mt-1">{isEn
+                    ? 'Enter a number from 0 to 80 or clear this field.'
+                    : '请输入 0 到 80 之间的数字，或清空此项。'}</p>}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="kiro-compaction-threshold"
+                    type="text"
+                    inputMode="decimal"
+                    aria-describedby="kiro-compaction-hint"
+                    aria-invalid={invalidThreshold}
+                    placeholder={isEn ? 'Model default' : '模型默认值'}
+                    value={settings.autoCompactionThreshold}
+                    onChange={event => {
+                      const value = event.target.value
+                      setSettings(prev => ({ ...prev, autoCompactionThreshold: value }))
+                    }}
+                    className="w-36 px-3 py-1.5 rounded-md border bg-background text-sm"
+                  />
+                  <span className="text-sm text-muted-foreground">%</span>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-1 border-t pt-4">
               <label htmlFor="kiro-ignore-files" className="font-medium">{isEn ? 'Ignore pattern files' : '忽略规则文件'}</label>
               <p id="kiro-ignore-files-hint" className="text-sm text-muted-foreground">{isEn
@@ -911,16 +957,19 @@ export function KiroSettingsPage() {
 
             {/* Toggle Options */}
             <div className="border-t pt-4 space-y-4">
-              <div className="flex items-center justify-between p-3 rounded-lg hover:bg-muted/50 transition-colors">
-                <div>
-                  <p className="font-medium">{isEn ? 'Enable Tab Autocomplete' : 'Tab 自动补全'}</p>
-                  <p className="text-sm text-muted-foreground">{isEn ? 'Tab Autocomplete allows Kiro Agent to provide code suggestions in the editor as you type.' : 'Tab 自动补全允许 Kiro Agent 在输入时提供代码建议'}</p>
+              {tabAutocompleteSupported && (
+                <div className="flex items-center justify-between p-3 rounded-lg hover:bg-muted/50 transition-colors">
+                  <div>
+                    <label htmlFor="kiro-tab-autocomplete" className="font-medium">{isEn ? 'Enable Tab Autocomplete' : 'Tab 自动补全'}</label>
+                    <p className="text-sm text-muted-foreground">{isEn ? 'Tab Autocomplete allows Kiro Agent to provide code suggestions in the editor as you type.' : 'Tab 自动补全允许 Kiro Agent 在输入时提供代码建议'}</p>
+                  </div>
+                  <Toggle
+                    id="kiro-tab-autocomplete"
+                    checked={settings.enableTabAutocomplete}
+                    onChange={(checked) => setSettings(prev => ({ ...prev, enableTabAutocomplete: checked }))}
+                  />
                 </div>
-                <Toggle
-                  checked={settings.enableTabAutocomplete}
-                  onChange={(checked) => setSettings(prev => ({ ...prev, enableTabAutocomplete: checked }))}
-                />
-              </div>
+              )}
 
               <div className="flex items-center justify-between p-3 rounded-lg hover:bg-muted/50 transition-colors">
                 <div>

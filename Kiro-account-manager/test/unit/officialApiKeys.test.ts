@@ -7,6 +7,7 @@ import {
 } from '../../src/main/officialApiKeys.ts'
 import { registerOfficialKeysIpc } from '../../src/main/ipc/officialApiKeys.ts'
 import { crc32 } from '../../src/shared/zipExport.ts'
+import pkg from '../../package.json' with { type: 'json' }
 
 const RAW = 'ksk_SYNTHETIC_NOT_A_REAL_KEY_001'
 const NOW = 1796600000000
@@ -57,6 +58,23 @@ test('model discovery forwards caller cancellation and does not continue paginat
   h.service.import(RAW)
   await assert.rejects(h.service.models(h.service.list().keys[0].id, controller.signal), /取消|中止/)
   assert.equal(observed?.aborted, true); assert.equal(calls, 1)
+})
+
+test('Key model queries use the control plane headers and reject malformed cursors before another call', async () => {
+  for (const nextToken of [' ', 'bad\r\nvalue', 'x'.repeat(16385), true]) {
+    let calls = 0
+    const h = fixture(async (_url, init) => {
+      calls++
+      const headers = new Headers(init?.headers)
+      assert.equal(headers.get('user-agent'), `kiroaccout/${pkg.version}`)
+      assert.equal(headers.get('tokentype'), 'API_KEY')
+      assert.deepEqual(JSON.parse(String(init?.body)), { origin: 'AI_EDITOR' })
+      return response({ models: [], nextToken })
+    })
+    h.service.import(RAW)
+    await assert.rejects(h.service.models(h.service.list().keys[0].id), /分页异常/)
+    assert.equal(calls, 1)
+  }
 })
 
 test('official Key management uses current RPC serializer, provider profile and sanitized command body', () => {

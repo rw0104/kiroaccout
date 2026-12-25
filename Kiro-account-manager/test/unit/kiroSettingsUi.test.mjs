@@ -350,6 +350,44 @@ test('Reviewer saves only its explicit change and cannot be edited for unsupport
   assert.equal(byId(oldTree, 'kiro-reviewer-enabled').props.disabled, true)
 })
 
+test('compaction editor sends numbers or null, blocks invalid values and follows the selected IDE', async () => {
+  const ctx = harness({ getKiroSettings: async target => target.type === 'default'
+    ? { settings: { autoCompactionThreshold: 0 }, compactionSupported: true }
+    : { settings: { enableTabAutocomplete: true }, tabAutocompleteSupported: true }
+  })
+  let tree = await ctx.ready()
+  const threshold = () => byId(ctx.render(), 'kiro-compaction-threshold')
+  assert.equal(String(threshold().props.value), '0')
+  assert.equal(button(tree, 'Save').props.disabled, true)
+  assert.doesNotMatch(text(tree), /Tab Autocomplete/)
+  assert.match(text(tree), /new or reopened/i)
+  for (const value of ['81', '-1', 'abc']) {
+    threshold().props.onChange({ target: { value } })
+    assert.equal(button(ctx.render(), 'Save').props.disabled, true)
+    await button(ctx.render(), 'Save').props.onClick()
+  }
+  assert.equal(ctx.calls.save.length, 0)
+  for (const value of ['47.5', '', '0']) {
+    threshold().props.onChange({ target: { value } })
+    await button(ctx.render(), 'Save').props.onClick()
+    assert.deepEqual(ctx.calls.save.at(-1).patch, { autoCompactionThreshold: value === '' ? null : Number(value) })
+    assert.equal(button(ctx.render(), 'Save').props.disabled, true)
+  }
+  byId(ctx.render(), 'kiro-settings-target').props.onChange({ target: { value: 'instance:synthetic-instance' } })
+  ctx.render()
+  await ctx.flush()
+  tree = ctx.render()
+  assert.equal(threshold(), undefined)
+  const tab = byId(tree, 'kiro-tab-autocomplete')
+  assert.equal(tab.props.checked, true)
+  tab.props.onChange(false)
+  await button(ctx.render(), 'Save').props.onClick()
+  assert.deepEqual(ctx.calls.save.at(-1), { patch: { enableTabAutocomplete: false }, target: { type: 'instance', instanceId: 'synthetic-instance' } })
+  const unknown = await harness().ready()
+  assert.equal(byId(unknown, 'kiro-compaction-threshold'), undefined)
+  assert.equal(byId(unknown, 'kiro-tab-autocomplete'), undefined)
+})
+
 test('ignore file editor saves filenames and preserves an initial model absent from the catalog', async () => {
   const ctx = harness({ getKiroSettings: async () => ({ settings: { ignoreFiles: ['.gitignore'], modelSelection: 'saved-model' }, memoryLocation: 'ide' }),
     getKiroAvailableModels: async () => ({ models: [{ id: 'one', name: 'One', description: '' }] }) })

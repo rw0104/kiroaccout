@@ -8,6 +8,7 @@ import {
 import type { KeyGatewayStart, KeyGatewayStatus, KeyGatewayStatistics } from '../shared/keyGateway'
 import { GatewaySettingsManager, GatewayConfigurationError } from './keyGatewaySettings'
 import { GatewayMeter, KeyGatewayUsageStore } from './keyGatewayUsage'
+import { gatewayVersionsLabel, isVerifiedGatewayVersion } from './keyGatewayCompatibility'
 
 export interface GatewayClientInspection {
   version?: string
@@ -17,7 +18,7 @@ export interface GatewayClientInspection {
 export interface KeyGatewayDependencies {
   resolveKey(id: string): OfficialKeyUpstream | undefined
   inspectClient(): Promise<GatewayClientInspection>
-  /** 只读检查本机 Kiro IDE 是否已存在登录态（桌面版 1.6.42 须先登录任意账号，网关才能接管请求）。 */
+  /** 只读检查本机 Kiro IDE 是否已存在登录态。 */
   inspectIdeAuth?(): Promise<{ signedIn: boolean; region?: string }> | { signedIn: boolean; region?: string }
   settings: GatewaySettingsManager
   usage: KeyGatewayUsageStore
@@ -34,14 +35,12 @@ class GatewayHttpError extends Error {
 }
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
-const VALIDATED_VERSIONS = new Set(['1.6.42'])
-const stripHeaders = new Set([
-  'x-amzn-kiro-profile',
-  'x-amzn-kiro-profile-arn',
-  'x-amzn-kiro-token',
-  'x-amzn-kiro-token-type',
-  'x-kiro-idp'
-])
+const runtimeHeaders = [
+  'x-amzn-kiro-attempt',
+  'x-amzn-kiro-fallback',
+  'x-amzn-kiro-client-attribution',
+  'x-amzn-kiro-mode-identifier'
+]
 export function prepareGatewayRequest(
   kind: 'krs' | 'cps',
   path: string,
@@ -70,7 +69,7 @@ export function prepareGatewayRequest(
       !new RegExp(`^${service}\\.[A-Za-z][A-Za-z0-9]{0,80}$`).test(target))
   )
     throw new GatewayHttpError(400, 'Expected current Kiro JSON RPC protocol')
-  if (path === '/v1/responses' && !contentType.toLowerCase().startsWith('application/json'))
+  if (path === '/v1/responses' && contentType.split(';')[0].trim().toLowerCase() !== 'application/json')
     throw new GatewayHttpError(415, 'Expected JSON')
   let parsed: unknown
   try {
@@ -86,15 +85,18 @@ export function prepareGatewayRequest(
     TokenType: 'API_KEY',
     'Content-Type': contentType
   }
-  for (const [name, value] of Object.entries(headers)) {
-    if (typeof value !== 'string' || stripHeaders.has(name) || /[\r\n]/.test(value)) continue
-    if (
-      ['accept', 'user-agent', 'x-amz-target', 'amz-sdk-request', 'amz-sdk-invocation-id'].includes(
-        name
-      ) ||
-      (name.startsWith('x-amzn-kiro-') && !/token|profile|identity/i.test(name))
-    )
-      forwarded[name] = value
+  // Do not forward arbitrary vendor headers, especially the IDE's account or session metadata.
+  const allowed = ['accept', 'user-agent']
+  if (path === '/') allowed.push('x-amz-target', 'amz-sdk-request', 'amz-sdk-invocation-id')
+  if (kind === 'krs') {
+    allowed.push(...runtimeHeaders)
+    if (path === '/v1/responses') allowed.push('x-amzn-kiro-origin')
+    const optOut = headers['x-amzn-codewhisperer-optout']
+    if (optOut === 'true' || optOut === 'false') forwarded['x-amzn-codewhisperer-optout'] = optOut
+  }
+  for (const name of allowed) {
+    const value = headers[name]
+    if (typeof value === 'string' && !/[\r\n]/.test(value)) forwarded[name] = value
   }
   return {
     url: `https://${kind === 'krs' ? 'runtime' : 'management'}.${key.region}.kiro.dev${path}`,
@@ -235,7 +237,7 @@ export class KeyGatewayService {
       clientVersion: this.inspection.version,
       supported:
         !!this.inspection.version &&
-        VALIDATED_VERSIONS.has(this.inspection.version) &&
+        isVerifiedGatewayVersion(this.inspection.version) &&
         this.inspection.supportsEndpointOverrides,
       reason: this.reason ?? this.inspection.reason,
       restartRequired: this.restartRequired,
@@ -255,7 +257,7 @@ export class KeyGatewayService {
     if (
       this.krs &&
       (!this.inspection.version ||
-        !VALIDATED_VERSIONS.has(this.inspection.version) ||
+        !isVerifiedGatewayVersion(this.inspection.version) ||
         !this.inspection.supportsEndpointOverrides)
     ) {
       this.conflict = true
@@ -281,10 +283,10 @@ export class KeyGatewayService {
       this.inspection = await this.deps.inspectClient()
       if (
         !this.inspection.version ||
-        !VALIDATED_VERSIONS.has(this.inspection.version) ||
+        !isVerifiedGatewayVersion(this.inspection.version) ||
         !this.inspection.supportsEndpointOverrides
       )
-        throw new Error('当前Kiro版本尚未通过网关端点兼容性核验。已核验版本：1.6.42。')
+        throw new Error(`当前 Kiro 版本尚未通过网关端点兼容性核验。已核验版本为 ${gatewayVersionsLabel}。`)
       const make = (kind: 'krs' | 'cps'): Server => {
         const server = http.createServer((req, res) => {
           void this.forward(kind, req, res)
@@ -431,7 +433,10 @@ export class KeyGatewayService {
         'Content-Type': upstream.headers.get('content-type') ?? 'application/octet-stream',
         'Cache-Control': 'no-store'
       }
-      for (const name of ['retry-after', 'x-amzn-requestid', 'x-amzn-kiro-ratelimit-retry-after']) {
+      const responseHeaders = ['retry-after', 'x-amzn-requestid', 'x-amzn-kiro-ratelimit-retry-after']
+      if (kind === 'krs') responseHeaders.push('x-amzn-kiro-conversation-id')
+      if (!upstream.ok) responseHeaders.push('x-amzn-errortype')
+      for (const name of responseHeaders) {
         const value = upstream.headers.get(name)
         if (value) headers[name] = value
       }

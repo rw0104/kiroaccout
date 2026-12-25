@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildControlPlaneRequest, requestControlPlane, ControlPlaneError } from '../../src/main/kiroControlPlane.ts'
 import { KIRO_SOCIAL_DEFAULT_PROFILE } from '../../src/shared/kiroProfiles.ts'
+import pkg from '../../package.json' with { type: 'json' }
 
 const identity = { accessToken: 'SYNTHETIC_ACCESS', provider: 'Google', authMethod: 'social', region: 'us-east-1' }
 const profileArn = 'arn:aws:codewhisperer:eu-central-1:123456789012:profile/SYNTHETIC'
@@ -12,6 +13,8 @@ test('current ControlPlane wire keeps identity region, profile, provider and ope
   assert.equal(social.url, 'https://management.us-east-1.kiro.dev/')
   assert.equal(social.headers['x-amz-target'], 'KiroControlPlaneBearerService.GetUsageLimits')
   assert.equal(social.headers['Content-Type'], 'application/x-amz-json-1.0')
+  assert.equal(social.headers['User-Agent'], `kiroaccout/${pkg.version}`)
+  assert.equal(social.headers['x-amzn-codewhisperer-optout'], undefined)
   assert.equal(social.headers.TokenType, undefined)
   assert.deepEqual(JSON.parse(social.body), { origin: 'AI_EDITOR', profileArn: KIRO_SOCIAL_DEFAULT_PROFILE })
   const idc = buildControlPlaneRequest({ ...identity, provider: 'Enterprise', authMethod: 'IdC', profileArn }, 'ListAvailableModels', { nextToken: 'SYNTHETIC_PAGE' })

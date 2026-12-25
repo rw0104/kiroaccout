@@ -599,19 +599,11 @@ export class OfficialKeysService {
     operation: 'GetUsageLimits' | 'ListAvailableModels',
     nextToken?: string
   ): { url: string; method: string; headers: Record<string, string>; body: string } {
-    return {
-      url: `https://management.${key.region}.kiro.dev/`,
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${key.key}`,
-        TokenType: 'API_KEY',
-        'Content-Type': 'application/x-amz-json-1.0',
-        'x-amz-target': `KiroControlPlaneBearerService.${operation}`,
-        'User-Agent': 'kiroaccout',
-        'amz-sdk-request': 'attempt=1; max=1'
-      },
-      body: JSON.stringify({ origin: 'AI_EDITOR', ...(nextToken ? { nextToken } : {}) })
-    }
+    return buildControlPlaneRequest(
+      { accessToken: key.key, region: key.region, authMethod: 'api_key' },
+      operation,
+      { nextToken }
+    )
   }
   refresh(id: string, signal?: AbortSignal): Promise<OfficialKeySummary> {
     validId(id)
@@ -730,10 +722,10 @@ export class OfficialKeysService {
       if (obj(data.defaultModel) && text(data.defaultModel.modelId) && data.defaultModel.modelId.trim()) {
         rows.push(data.defaultModel as unknown as KiroModel)
       }
-      nextToken =
-        typeof data.nextToken === 'string' && data.nextToken.length <= 16384
-          ? data.nextToken
-          : undefined
+      if (data.nextToken != null && data.nextToken !== '' &&
+          (!text(data.nextToken, 16384) || !data.nextToken.trim()))
+        throw new OfficialKeyError('invalid_response', '模型目录分页异常。')
+      nextToken = typeof data.nextToken === 'string' ? data.nextToken : undefined
       if (nextToken) {
         if (seen.has(nextToken) || seen.size >= 100 || rows.length > 10000)
           throw new OfficialKeyError('invalid_response', '模型目录分页异常。')

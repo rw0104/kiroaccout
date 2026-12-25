@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { requireTrustedMainWindow } from '../../src/main/trustedIpc.ts'
 import {
   readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject,
-  resolveKiroSettingsTarget, kiroSettingsFailure, kiroMemoryLocation, kiroReviewerSupported
+  resolveKiroSettingsTarget, kiroSettingsFailure, kiroSettingsCapabilities
 } from '../../src/main/kiroSettings.ts'
 
 const ts = createRequire(import.meta.url)('typescript')
@@ -40,7 +40,7 @@ function harness(fixture, initial, resolveInstance = async () => { throw new Err
     writeFileSync: (path, content) => { writes.push(path); files.set(path, content) }
   }
   const context = vm.createContext({
-    inspectKiroSettingsVersion: async () => fixture.version, kiroMemoryLocation, kiroReviewerSupported,
+    inspectKiroSettingsVersion: async () => fixture.version, kiroSettingsCapabilities,
     requireTrustedMainWindow, mainWindow, join, __dirname: dirname, is: { dev: false }, createSteeringFiles: () => ({ list: () => [] }),
     process: { platform: fixture.platform, env: fixture.env },
     readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject,
@@ -123,6 +123,61 @@ test('Reviewer settings follow the selected IDE version and only change on expli
   }
 })
 
+test('IDE 1.7.76 compaction defaults and numeric overrides preserve retired Tab and unrelated JSONC settings', async () => {
+  const key = 'kiroAgent.compaction.autoCompactionThreshold'
+  const content = '\uFEFF{\r\n\t// keep this\r\n\t"kiroAgent.enableTabAutocomplete": true,\r\n\t"other": 42,\r\n}\r\n'
+  const ctx = harness({ ...windows, version: '1.7.76' }, [[windows.settingsPath, content]])
+  const loaded = await ctx.readSettings()
+  assert.equal(loaded.compactionSupported, true)
+  assert.equal(loaded.settings.autoCompactionThreshold, null)
+  assert.equal(loaded.tabAutocompleteSupported, false)
+  assert.equal(Object.hasOwn(loaded.settings, 'enableTabAutocomplete'), false)
+  assert.equal(ctx.writes.length, 0)
+  assert.equal((await ctx.saveSettings(undefined, { workflowsEnabled: true })).success, true)
+  assert.equal(Object.hasOwn(parseKiroSettingsObject(ctx.files.get(windows.settingsPath)), key), false)
+  for (const value of [0, 45.25, 80, null]) {
+    assert.equal((await ctx.saveSettings(undefined, { autoCompactionThreshold: value })).success, true)
+    const written = ctx.files.get(windows.settingsPath)
+    assert.match(written, /^\uFEFF\{\r\n\t\/\/ keep this/)
+    const parsed = parseKiroSettingsObject(written)
+    assert.equal(parsed[key], value)
+    assert.equal(parsed.other, 42)
+    assert.equal(parsed['kiroAgent.enableTabAutocomplete'], true)
+    assert.equal((await ctx.readSettings()).settings.autoCompactionThreshold, value)
+  }
+  const before = ctx.writes.length
+  for (const value of [-0.01, 80.01, Infinity, NaN, false, {}, [], '60']) {
+    assert.equal((await ctx.saveSettings(undefined, { autoCompactionThreshold: value, workflowsEnabled: false })).success, false)
+  }
+  assert.equal(ctx.writes.length, before)
+})
+
+test('settings IPC rechecks the selected IDE before changing a version-specific setting', async () => {
+  const original = '{"kiroAgent.enableTabAutocomplete":true,"kiroAgent.compaction.autoCompactionThreshold":54}'
+  const fixture = { ...windows, version: '1.7.53' }
+  const ctx = harness(fixture, [[windows.settingsPath, original]])
+  const legacy = await ctx.readSettings()
+  assert.equal(legacy.tabAutocompleteSupported, true)
+  assert.equal(legacy.settings.enableTabAutocomplete, true)
+  assert.equal((await ctx.saveSettings(undefined, { enableTabAutocomplete: false })).success, true)
+  const before = ctx.files.get(windows.settingsPath)
+  for (const version of ['1.7.54', '1.7.75', '1.7.76-rc.1', 'invalid', undefined]) {
+    fixture.version = version
+    const loaded = await ctx.readSettings()
+    assert.equal(loaded.tabAutocompleteSupported, false)
+    assert.equal(loaded.compactionSupported, false)
+    assert.equal(Object.hasOwn(loaded.settings, 'autoCompactionThreshold'), false)
+    assert.equal((await ctx.saveSettings(undefined, { enableTabAutocomplete: true })).success, false)
+    assert.equal((await ctx.saveSettings(undefined, { autoCompactionThreshold: null })).success, false)
+  }
+  fixture.version = '1.8.0'
+  assert.equal((await ctx.readSettings()).settings.autoCompactionThreshold, 54)
+  fixture.version = '1.6.42'
+  assert.equal((await ctx.saveSettings(undefined, { autoCompactionThreshold: 50 })).success, false)
+  assert.equal(ctx.files.get(windows.settingsPath), before)
+  assert.equal(ctx.writes.length, 1)
+})
+
 test('actual IPC rejects malformed files and invalid patches without writing or disclosing their content', async () => {
   for (const content of ['{"private":"SYNTHETIC_PRIVATE"', '[1,2]', 'null', '{"duplicate":1,"duplicate":2}']) {
     const ctx = harness(windows, [[windows.settingsPath, content]])
@@ -185,14 +240,15 @@ test('actual settings IPC rejects arbitrary paths, deleted instance IDs and unkn
 
 test('JSONC edits preserve escaped strings, CRLF, tabs, comments and unrelated settings', () => {
   const content = '\uFEFF{\r\n\t/* keep block */ "synthetic.text": "quoted \\\" // not a comment, }",\r\n\t"kiroAgent.memory": "off", // keep inline\r\n}\r\n'
-  const updated = updateKiroSettingsDocument(content, { memory: 'useAndLearn' })
+  const capabilities = kiroSettingsCapabilities(windows.version)
+  const updated = updateKiroSettingsDocument(content, { memory: 'useAndLearn' }, capabilities)
   assert.ok(updated.startsWith('\uFEFF'))
   assert.match(updated, /\r\n\t/)
   assert.match(updated, /keep block/)
   assert.match(updated, /keep inline/)
   assert.equal(parseKiroSettingsObject(updated)['synthetic.text'], parseKiroSettingsObject(content)['synthetic.text'])
-  assert.equal(readKiroSettingsDocument(updated).memory, 'useAndLearn')
-  assert.deepEqual(parseKiroSettingsObject(updateKiroSettingsDocument('// retained comment\n', { memory: 'off' })), { 'kiroAgent.memory': 'off' })
+  assert.equal(readKiroSettingsDocument(updated, capabilities).memory, 'useAndLearn')
+  assert.deepEqual(parseKiroSettingsObject(updateKiroSettingsDocument('// retained comment\n', { memory: 'off' }, capabilities)), { 'kiroAgent.memory': 'off' })
 })
 
 test('current IDE uses its Memory sidebar and leaves deprecated JSON intact when saving other settings', async () => {

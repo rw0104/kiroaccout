@@ -1,7 +1,8 @@
-// Kiro IDE 1.6.42: Runtime's actual AWS JSON 1.0 serializer,
+// Kiro IDE 1.7.76: Runtime's actual AWS JSON 1.0 serializer,
 // request mode attribution and single-transport attempt/fallback headers.
 // No Electron/store/system side effects; the HTTP seam is injectable for offline tests.
 import type { KiroPayload, KiroToolUse, KiroUsage, ProxyAccount } from './types'
+import { MANAGER_USER_AGENT } from '../managerUserAgent'
 
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d+$/
 const PROFILE_ARN = /^arn:(?:aws|aws-us-gov|aws-cn):(?:codewhisperer|kiro|q):([a-z]{2}(?:-[a-z]+)+-\d+):\d{12}:profile\/[A-Za-z0-9_-]+$/
@@ -154,7 +155,6 @@ export interface RuntimeCallContext {
 export interface RuntimeRequestOptions extends RuntimeCallContext {
   regionOverride?: string
   agentMode?: 'vibe' | 'spec'
-  clientVersion?: string
 }
 
 export function buildRuntimeRequest(account: ProxyAccount, original: KiroPayload, options: RuntimeRequestOptions = {}): {
@@ -216,7 +216,9 @@ export function buildRuntimeRequest(account: ProxyAccount, original: KiroPayload
     'content-type': 'application/x-amz-json-1.0',
     'x-amz-target': 'KiroRuntimeService.GenerateAssistantResponse',
     'Authorization': `Bearer ${account.accessToken}`,
-    'user-agent': `kiroaccout/${options.clientVersion?.replace(/[^0-9A-Za-z.+-]/g, '') || '1'}`,
+    'user-agent': MANAGER_USER_AGENT,
+    // Manager-originated prompts have no IDE content-collection consent.
+    'x-amzn-codewhisperer-optout': 'true',
     'amz-sdk-request': 'attempt=1; max=1',
     // This adapter makes exactly one transport invocation and no model fallback.
     'x-amzn-kiro-attempt': '1;max=1',
@@ -302,6 +304,40 @@ export interface ExecuteRuntimeOptions extends RuntimeRequestOptions, RuntimeCal
   onEventCounts?: (counts: Record<string, number>) => void
   /** Explicit diagnostic consumer owns redaction and size limits. Never logged by default. */
   onRawEvent?: (headers: Record<string, string>, event: Record<string, unknown>) => void
+}
+
+function runtimeRetryAfterMs(headers: Headers): number | undefined {
+  const vendor = headers.get('x-amzn-kiro-ratelimit-retry-after')?.trim()
+  if (vendor && /^\d+(?:\.\d+)?$/.test(vendor)) {
+    const ms = Number(vendor)
+    if (Number.isFinite(ms) && ms <= Number.MAX_SAFE_INTEGER) return ms
+  }
+
+  const value = headers.get('retry-after')?.trim()
+  if (!value) return undefined
+  if (/^\d+$/.test(value)) {
+    const ms = Number(value) * 1000
+    return Number.isSafeInteger(ms) ? ms : undefined
+  }
+
+  // Normalize obsolete HTTP dates to IMF-fixdate, then round-trip to reject
+  // invalid dates and loose numeric input that Date.parse would accept.
+  const now = Date.now()
+  const rfc850 = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d\d)-(\w{3})-(\d\d) (\d\d:\d\d:\d\d) GMT$/.exec(value)
+  const asctime = /^(\w{3}) (\w{3}) ( \d|\d\d) (\d\d:\d\d:\d\d) (\d{4})$/.exec(value)
+  let date = value
+  if (rfc850) {
+    const [, day, dd, month, yy, time] = rfc850
+    const latest = new Date(now).getUTCFullYear() + 50
+    const year = latest - ((latest - Number(yy)) % 100)
+    date = `${day.slice(0, 3)}, ${dd} ${month} ${year} ${time} GMT`
+  } else if (asctime) {
+    const [, day, month, dd, time, year] = asctime
+    date = `${day}, ${dd.replace(' ', '0')} ${month} ${year} ${time} GMT`
+  }
+  const timestamp = Date.parse(date)
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toUTCString() !== date) return undefined
+  return Math.max(0, timestamp - now)
 }
 
 /** Single upstream invocation. Never retries or changes endpoints after a failure. */
@@ -401,8 +437,8 @@ export async function executeRuntimeRequest(options: ExecuteRuntimeOptions): Pro
     if (!response.ok) {
       // Do not consume/log arbitrary upstream error bodies: they can echo tokens or account details.
       void response.body?.cancel().catch(() => undefined)
-      const retryAfter = Number(response.headers.get('x-amzn-kiro-ratelimit-retry-after'))
-      throw new KiroRuntimeError('http_error', response.status === 403 ? 'Kiro Runtime permission denied' : response.status === 401 ? 'Kiro Runtime credentials are not accepted' : response.status === 429 ? 'Kiro Runtime request throttled' : 'Kiro Runtime request failed', { upstreamStatus: response.status, retryAfterMs: response.status === 429 && Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined })
+      const retryAfterMs = response.status === 429 ? runtimeRetryAfterMs(response.headers) : undefined
+      throw new KiroRuntimeError('http_error', response.status === 403 ? 'Kiro Runtime permission denied' : response.status === 401 ? 'Kiro Runtime credentials are not accepted' : response.status === 429 ? 'Kiro Runtime request throttled' : 'Kiro Runtime request failed', { upstreamStatus: response.status, retryAfterMs })
     }
     if (!response.body) throw new KiroRuntimeError('empty_stream', 'Runtime response body is missing')
     const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()

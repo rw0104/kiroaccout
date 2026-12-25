@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -222,9 +222,55 @@ test('configuration bounds the synchronous commit helper to five seconds and abs
   assert.throws(() => createCrewAccessAdapter({ ...options, pythonExecutable: 'python' }))
 })
 
+test('Crew 0.17.0 keeps deprecated bundle settings and rejects other engines or stale settings', t => {
+  const { options } = fixture(t)
+  mkdirSync(options.dataHome, { recursive: true })
+  const python = ['python3', 'python'].find(command => spawnSync(command, ['--version'], { timeout: 5000 }).status === 0)
+  assert.ok(python)
+  const probe = `
+import json, runpy, sys
+from pathlib import Path
+from types import ModuleType
+helper = runpy.run_path(sys.argv[1])
+home = Path(sys.argv[2])
+config = home / 'config.json'
+crew = sys.modules['kiro_crew'] = ModuleType('kiro_crew')
+crew.__version__ = '0.17.0'
+loader = sys.modules['kiro_crew.config.loader_document'] = ModuleType('kiro_crew.config.loader_document')
+def unexpected_write(*args, **kwargs):
+    raise AssertionError('must not change Crew configuration')
+loader.update_config_locked = unexpected_write
+auth = helper['auth_revision'](home)
+def check_failure(request, expected):
+    try: helper['ensure_engine'](request, home, auth)
+    except helper['Refusal'] as error: assert error.code == expected
+    else: raise AssertionError('expected refusal')
+for agent in ({}, {'kas_bundle': False}, {'kas_bundle': True}):
+    raw = json.dumps({'agent': agent})
+    config.write_text(raw)
+    for explicit in (True, False):
+        request = {'explicit': explicit, 'expectedRevision': helper['revision'](home)}
+        assert helper['ensure_engine'](request, home, auth) == (False, ['acp', 'kas', agent.get('kas_bundle', False)])
+        assert config.read_text() == raw
+config.write_text('{}')
+check_failure(request, 'target-changed')
+for agent in ({'provider': 'other'}, {'acp_backend': 'other'}):
+    config.write_text(json.dumps({'agent': agent}))
+    check_failure({'expectedRevision': helper['revision'](home), 'explicit': True}, 'unsupported-engine')
+crew.__version__ = '0.14.2'
+config.write_text('{}')
+check_failure({'expectedRevision': helper['revision'](home), 'explicit': False}, 'target-changed')
+`
+  execFileSync(python, ['-I', '-B', '-c', probe, helperPath, options.dataHome], { windowsHide: true, timeout: 5000 })
+})
+
 // Opt-in local integration uses the actual unpacked, signed Crew distribution. No downloads,
 // account libraries, or real user data are accessed; CI still exercises all adapter contracts.
 const officialPython = process.env.KIRO_CREW_TEST_PYTHON
+const officialVersion = officialPython && execFileSync(officialPython,
+  ['-I', '-B', '-c', 'from kiro_crew import __version__; print(__version__)'],
+  { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim()
+const nativeKas = officialVersion === '0.17.0'
 
 interface MultiSlotObservation {
   provider: string
@@ -312,10 +358,10 @@ test('official Crew TokenStore stores usable access-only, preserves generations 
     const firstRevision = await adapter.write(firstAccess, await adapter.readRevision(), () => {}, context)
     assert.equal(firstRevision, await adapter.readRevision())
     const savedConfig = JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8'))
-    // Crew 0.14.2 audits vault reads through its official config loader. On a
+    // Crew audits vault reads through its official config loader. On a
     // never-opened config that loader migrates the default agent and version stamp.
     // Preserve that official behavior, while checking every user-supplied field.
-    assert.deepEqual(savedConfig.agent, { ...baseConfig.agent, kas_bundle: true })
+    assert.deepEqual(savedConfig.agent, { ...baseConfig.agent, kas_bundle: !nativeKas })
     assert.deepEqual(savedConfig.ui, baseConfig.ui)
     assert.deepEqual(savedConfig.custom, baseConfig.custom)
     assert.deepEqual(Object.keys(savedConfig).filter(key => !['agent', 'ui', 'custom', 'agents', 'default_agent', 'meta'].includes(key)), [])
@@ -323,7 +369,7 @@ test('official Crew TokenStore stores usable access-only, preserves generations 
       assert.equal(savedConfig.default_agent, 'default')
       assert.deepEqual(Object.keys(savedConfig.agents), ['default'])
       assert.equal(savedConfig.agents.default.kiro_agent, 'kirocrew')
-      assert.equal(savedConfig.meta.lastTouchedVersion, '0.14.2')
+      assert.equal(savedConfig.meta.lastTouchedVersion, officialVersion)
     }
     assert.equal(readFileSync(join(options.dataHome, 'config.local.json'), 'utf8'), overlay)
     const signedIn = readFileSync(join(options.dataHome, 'kas', 'signed-in'), 'utf8')
@@ -341,11 +387,11 @@ test('official Crew TokenStore stores usable access-only, preserves generations 
     assert.notEqual(readFileSync(join(options.dataHome, 'kas', 'signed-in'), 'utf8'), signedIn)
     assert.notEqual(readFileSync(join(options.dataHome, 'kas', 'signed-out'), 'utf8'), signedOut)
     const inspector = [
-      'import json,sys', 'from kiro_crew.auth.store import TokenStore',
+      'import json,sys', 'from kiro_crew import __version__', 'from kiro_crew.auth.store import TokenStore',
       'from kiro_crew.config import KiroCrewConfig',
       's=TokenStore(json.loads(sys.stdin.read())["home"]);t=s.resolve()',
       'cfg=KiroCrewConfig.load()',
-      'print(json.dumps({"usable":t.is_usable(),"storable":t.is_storable(),"refreshAbsent":t.refresh_token is None,"secretAbsent":t.client_secret is None,"expected":t.access_token=="SYNTHETIC_OTHER_ACCOUNT","region":t.region,"ownEngine":cfg.agent.kas_bundle and cfg.agent.acp_backend=="kas" and cfg.agent.provider=="acp","otherSlotsEmpty":all(s.load(k) is None for k in ("builder_id","identity_center","external_idp"))}))'
+      'print(json.dumps({"usable":t.is_usable(),"storable":t.is_storable(),"refreshAbsent":t.refresh_token is None,"secretAbsent":t.client_secret is None,"expected":t.access_token=="SYNTHETIC_OTHER_ACCOUNT","region":t.region,"ownEngine":(__version__=="0.17.0" or cfg.agent.kas_bundle) and cfg.agent.acp_backend=="kas" and cfg.agent.provider=="acp","otherSlotsEmpty":all(s.load(k) is None for k in ("builder_id","identity_center","external_idp"))}))'
     ].join('\n')
     const checked = JSON.parse(execFileSync(officialPython!, ['-I', '-B', '-c', inspector], {
       input: JSON.stringify({ home: options.dataHome }), encoding: 'utf8', windowsHide: true, timeout: 5000,
@@ -383,11 +429,14 @@ test('official helper reports uncertainty when a real vault save succeeds and su
       input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, timeout: 5000,
       env: { ...process.env, KIROCREW_HOME: options.dataHome }
     })
-    assert.deepEqual(JSON.parse(output), { ok: false, error: 'write-failed', writeUncertain: true, backendConfigured: true })
+    assert.deepEqual(JSON.parse(output), { ok: false, error: 'write-failed', writeUncertain: true,
+      ...(!nativeKas && { backendConfigured: true }) })
     assert.doesNotMatch(output, /SYNTHETIC_PRIVATE_AFTER_COMMIT|SYNTHETIC_ACCESS/)
     assert.equal(existsSync(join(options.dataHome, 'kas/.vault/secrets.enc')), true)
     assert.notEqual(readCrewAccessRevision(options.dataHome), before)
-    assert.equal(JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8')).agent.kas_bundle, true)
+    const configPath = join(options.dataHome, 'config.json')
+    const config = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : {}
+    assert.equal(config.agent?.kas_bundle, nativeKas ? undefined : true)
   })
 
 test('official helper never changes the user engine during background sync or overrides an overlay/non-Kiro choice',
@@ -397,10 +446,13 @@ test('official helper never changes the user engine during background sync or ov
     const adapter = createCrewAccessAdapter(options)
     const first = await adapter.write(token(), await adapter.readRevision(), () => {}, context)
     const vault = readFileSync(join(options.dataHome, 'kas/.vault/secrets.enc'))
-    writeFileSync(join(options.dataHome, 'config.json'), JSON.stringify({ agent: { kas_bundle: false }, keep: 'SYNTHETIC' }))
+    const changed = { agent: { kas_bundle: nativeKas }, keep: 'SYNTHETIC' }
+    writeFileSync(join(options.dataHome, 'config.json'), JSON.stringify(changed))
     await assert.rejects(adapter.write(token(), first, () => {}, { ...context, explicit: false }), { code: 'target-changed' })
-    await assert.rejects(adapter.write(token(), await adapter.readRevision(), () => {}, { ...context, explicit: false }), { code: 'target-changed' })
-    assert.deepEqual(JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8')), { agent: { kas_bundle: false }, keep: 'SYNTHETIC' })
+    if (!nativeKas) {
+      await assert.rejects(adapter.write(token(), await adapter.readRevision(), () => {}, { ...context, explicit: false }), { code: 'target-changed' })
+    }
+    assert.deepEqual(JSON.parse(readFileSync(join(options.dataHome, 'config.json'), 'utf8')), changed)
     assert.deepEqual(readFileSync(join(options.dataHome, 'kas/.vault/secrets.enc')), vault)
     for (const configuration of [
       { base: { agent: { provider: 'ollama', kas_bundle: true } }, overlay: {} },

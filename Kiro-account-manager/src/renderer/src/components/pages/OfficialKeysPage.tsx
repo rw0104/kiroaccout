@@ -2239,7 +2239,7 @@ export function OfficialKeysPage(): React.JSX.Element {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">已核验客户端</span>
                 <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                  Kiro {gatewayStatus?.clientVersion || '1.6.42'}
+                  {gatewayStatus?.clientVersion ? `Kiro ${gatewayStatus.clientVersion}` : '未检测到版本'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -2266,10 +2266,8 @@ export function OfficialKeysPage(): React.JSX.Element {
                   重要说明：桌面版 Kiro IDE 不能仅靠官方 Key 跳过 Sign in 登录页
                 </p>
                 <p>
-                  Kiro 桌面端（1.6.42）官方仅在云端 Web 版开放 <code>KIRO_API_KEY</code>{' '}
-                  免登。本地网关的作用是在 Kiro IDE{' '}
-                  <strong>已登录任意账号（免费号或零额度号均可）</strong>
-                  后，将对话与模型请求重定向到本地并自动替换为当前官方 Key 凭据（消耗 Key 额度）。
+                  请先在 Kiro IDE 中正常登录。启用本地网关后，对话和模型请求将使用所选官方 Key，
+                  并消耗该 Key 的额度。
                 </p>
                 <p>
                   若你当前 Kiro IDE 停在 Sign in 页面，请先点下方「前往账户管理切号」（或在 IDE

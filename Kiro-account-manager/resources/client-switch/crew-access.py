@@ -117,6 +117,7 @@ def ensure_engine(data, home, expected_auth):
     The config and credential vault are separate transactions. A later auth failure
     leaves this safe engine setting in place; no stale config snapshot is restored.
     """
+    from kiro_crew import __version__
     from kiro_crew.config.loader_document import update_config_locked
 
     base = read_config_document(home / "config.json")
@@ -124,8 +125,12 @@ def ensure_engine(data, home, expected_auth):
     selected = engine_settings(base, overlay)
     if selected[:2] != ["acp", "kas"] or agent_section(overlay).get("kas_bundle") is False:
         raise Refusal("unsupported-engine")
-    if selected[2]:
-        return False
+    if combine_revision(expected_auth, selected) != data["expectedRevision"]:
+        raise Refusal("target-changed")
+    # In the verified 0.17.0 package KAS always runs Crew's own engine.
+    # Keep the deprecated flag exactly as stored, including an absent flag.
+    if selected[2] or __version__ == "0.17.0":
+        return False, selected
     if not data["explicit"]:
         raise Refusal("target-changed")
 
@@ -149,7 +154,7 @@ def ensure_engine(data, home, expected_auth):
                          stamp_meta=False, on_corrupt="fail", wait_for_lock=True)
     if read_engine(home) != ["acp", "kas", True]:
         raise Refusal("target-changed")
-    return True
+    return True, ["acp", "kas", True]
 
 
 def parse(raw):
@@ -217,7 +222,7 @@ def project(data):
         raise Refusal("credential-unusable")
     if token.is_expired():
         raise Refusal("credential-unusable")
-    backend_configured = ensure_engine(data, home, expected_auth)
+    backend_configured, expected_engine = ensure_engine(data, home, expected_auth)
     data["_backend_configured"] = backend_configured
     store = TokenStore(home)
     if not all(callable(getattr(store, name, None)) for name in
@@ -228,7 +233,7 @@ def project(data):
 
     def commit():
         nonlocal committed_revision
-        if auth_revision(home) != expected_auth or read_engine(home) != ["acp", "kas", True]:
+        if auth_revision(home) != expected_auth or read_engine(home) != expected_engine:
             raise Refusal("target-changed")
         if token.is_expired():
             raise Refusal("credential-unusable")
@@ -266,7 +271,7 @@ def project(data):
         written = store.load(token.identity)
         if written is None or written.access_token != token.access_token or written.refresh_token is not None:
             raise Refusal("write-failed")
-        if read_engine(home) != ["acp", "kas", True]:
+        if read_engine(home) != expected_engine:
             raise Refusal("target-changed")
         committed_revision = revision(home)
 

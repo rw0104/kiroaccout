@@ -218,6 +218,65 @@
           "sha256": "0b84c8161b0c3b3a7373507762c371a8604d830ccbc0c74a43734b26e63051be"
         }
       ]
+    },
+    {
+      "id": "crew-0.17.0-native-model-catalog",
+      "testedVersion": "0.17.0",
+      "upstreamCommit": "2cb0d6c6f8d4fd2a7778c3c68889987ccbc02137",
+      "checks": [
+        {
+          "target": "agent_sdk/kas_model_catalog.py",
+          "sha256": "cdf757d891bf2dd9b89291595c75e43834442c182373b6ca61dd486d2ed1eccd"
+        },
+        {
+          "target": "agent_sdk/engine_sign_in.py",
+          "sha256": "889999137947b72bb2fee87c2afd7690a51b2ac25cf5d567eee198507dc00ccb"
+        },
+        {
+          "target": "acp/session_handle_model_selection.py",
+          "sha256": "5ed1650b4e8e7e2fbaca353e26cbcf3277135c75583d7dac4199477c9f12d4d2"
+        },
+        {
+          "target": "acp/session_handle_updates.py",
+          "sha256": "a5adc0d415512aa515ab57fd792faa7641ae204e5afc048427ad6d5f87a1357d"
+        },
+        {
+          "target": "acp/session_handle_class.py",
+          "sha256": "4ae5e03ecb195f454bb5ec79a3f94d3342675364d0ff3f560151199e83d27a0b"
+        },
+        {
+          "target": "acp/kas_engine_features.py",
+          "sha256": "81fb65081b8a040299347f2f6d3501238b59cbb99b09364b6d56934fcfd1cf1c"
+        },
+        {
+          "target": "acp/runtime_session_create.py",
+          "sha256": "32b8371c770364936cfc7c18933489a4700288c1eeeebde50715599b57b38f1b"
+        },
+        {
+          "target": "acp/runtime_session_load.py",
+          "sha256": "18b41b67d58f967b0e7ffcc4ce486bcbb6d057a5e6750a70e4e487dcf2e1ba25"
+        },
+        {
+          "target": "dashboard/handlers/models_kas_bundle.py",
+          "sha256": "4a828bbdc4b68c733a250da16947519de33f83bb206d294537ca723a16ec6c1e"
+        },
+        {
+          "target": "dashboard/handlers/models_cold_probe.py",
+          "sha256": "5f8c3673b2dbfce0772d17b5e7675be39412a55eb80cd644fe34b05c77e08c1e"
+        },
+        {
+          "target": "static/dist/assets/main-D1XOTm7G.js",
+          "sha256": "d664b11a11db3a5f637afa8c13d935ca0bd4b147b12036e1cb0325a4c60e0838"
+        },
+        {
+          "target": "static/dist/assets/main-D1XOTm7G.js.gz",
+          "sha256": "c7d471ca6287782cb6b18d539dad98d403245708597f4e698a695107bb044011"
+        },
+        {
+          "target": "static/dist/assets/main-D1XOTm7G.js.br",
+          "sha256": "3c2f84d0387b6f80514fb45f50236a27c9f457b46c89510b5e9e6efca02343de"
+        }
+      ]
     }
   ]
 }

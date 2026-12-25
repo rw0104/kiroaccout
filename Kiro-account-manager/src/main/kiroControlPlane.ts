@@ -1,7 +1,8 @@
-// Reverified against Kiro IDE 1.6.42 / Agent 1.1.1344: AWS JSON 1.0, regardless of
+// Reverified against Kiro IDE 1.7.76 / Agent 1.1.1565: AWS JSON 1.0, regardless of
 // the REST traits retained in its Smithy schemas. No refresh or region retry.
 import { resolveIdentity } from '../shared/authIdentity'
 import { defaultKiroProfile } from '../shared/kiroProfiles'
+import { MANAGER_USER_AGENT } from './managerUserAgent'
 
 export interface ControlPlaneIdentity {
   accessToken: string
@@ -131,7 +132,7 @@ export function buildControlPlaneRequest(identity: ControlPlaneIdentity, operati
     Authorization: `Bearer ${identity.accessToken}`,
     'Content-Type': 'application/x-amz-json-1.0',
     'x-amz-target': `KiroControlPlaneBearerService.${operation}`,
-    'User-Agent': 'kiroaccout',
+    'User-Agent': MANAGER_USER_AGENT,
     'amz-sdk-request': 'attempt=1; max=1'
   }
   if (apiKey) {

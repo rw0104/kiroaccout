@@ -82,8 +82,8 @@ function snapshot(db: DatabaseSync): string {
 const absent = (): string => createHash('sha256').update('cli-access-v2\0absent').digest('hex')
 const digest = (value: string): string => createHash('sha256').update('cli-access-v2\0').update(value).digest('hex')
 
-/** Native CLI 3.1 access-only schema, verified without refresh tokens or registrations. */
-export function cliAccessPayload(access: Readonly<AccessCredential>): { key: string; value: string } {
+/** Native CLI access-only schema, verified without refresh tokens or registrations. */
+export function cliAccessPayload(access: Readonly<AccessCredential>, cliVersion?: string): { key: string; value: string } {
   if (Object.keys(access).some(key => !['accessToken', 'expiresAt', 'provider', 'authMethod', 'profileArn', 'region', 'startUrl'].includes(key))) {
     throw new ClientAccessProjectionError('credential-unusable')
   }
@@ -117,14 +117,16 @@ export function cliAccessPayload(access: Readonly<AccessCredential>): { key: str
       oauth_flow: 'DeviceCode'
     }),
     ...(access.provider === 'Enterprise' ? { start_url: access.startUrl } : {}),
-    ...(access.profileArn ? { profile_arn: access.profileArn } : {})
+    // Windows CLI 3.14.0 drops profile_arn when reserializing IdC tokens.
+    // Its selected profile stays in state and is covered by the same revision.
+    ...(access.profileArn && (social || cliVersion !== '3.14.0') ? { profile_arn: access.profileArn } : {})
   }
   return { key: social ? tokenKeys[0] : tokenKeys[1], value: JSON.stringify(value) }
 }
 
-export function createCliAccessAdapter(options: { databasePath: string; authDomainId: string }): ClientAccessProjectionAdapter {
+export function createCliAccessAdapter(options: { databasePath: string; authDomainId: string; cliVersion?: string }): ClientAccessProjectionAdapter {
   if (!isAbsolute(options.databasePath) || !options.authDomainId) throw new Error('Invalid CLI access configuration')
-  const filename = options.databasePath
+  const { databasePath: filename, cliVersion } = options
   const checkParent = (): void => {
     for (let current = dirname(filename); ; current = dirname(current)) {
       try {
@@ -136,7 +138,7 @@ export function createCliAccessAdapter(options: { databasePath: string; authDoma
   }
   return {
     authDomainId: options.authDomainId,
-    validate: access => { cliAccessPayload(access) },
+    validate: access => { cliAccessPayload(access, cliVersion) },
     async readRevision() {
       try {
         checkParent()
@@ -147,7 +149,7 @@ export function createCliAccessAdapter(options: { databasePath: string; authDoma
       } catch { throw new ClientAccessProjectionError('target-read-failed') }
     },
     async write(access, expectedRevision, assertCurrent, context) {
-      const payload = cliAccessPayload(access)
+      const payload = cliAccessPayload(access, cliVersion)
       if (access.expiresAt <= Date.now() + 180_000) throw new ClientAccessProjectionError('credential-unusable')
       const { DatabaseSync } = await import('node:sqlite')
       let db: DatabaseSync | undefined

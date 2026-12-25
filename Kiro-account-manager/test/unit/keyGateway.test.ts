@@ -154,6 +154,85 @@ test('gateway forwarding accepts only known fixed service routes and strips orig
     )
   )
 })
+test('Runtime keeps the explicit privacy choice and only the expected route headers', () => {
+  const body = Buffer.from('{}')
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'x-amzn-kiro-origin': 'AI_EDITOR',
+    'x-amzn-kiro-attempt': '1;max=1',
+    'x-amzn-kiro-client-attribution': 'synthetic',
+    'x-amzn-kiro-user-agent': 'private',
+    'x-amzn-kiro-unrelated': 'private',
+    'x-amzn-kiro-session-id': 'private',
+    'x-amzn-kiro-profile-arn': 'private',
+    'x-amz-target': 'KiroRuntimeService.GenerateAssistantResponse'
+  }
+  for (const choice of ['true', 'false']) {
+    const result = prepareGatewayRequest('krs', '/v1/responses', {
+      ...headers, 'x-amzn-codewhisperer-optout': choice
+    }, body, key())
+    assert.equal(result.headers['x-amzn-codewhisperer-optout'], choice)
+    assert.equal(result.headers['x-amzn-kiro-origin'], 'AI_EDITOR')
+    assert.equal(result.headers['x-amz-target'], undefined)
+    assert.doesNotMatch(JSON.stringify(result.headers), /private/)
+  }
+  assert.throws(() => prepareGatewayRequest('krs', '/v1/responses',
+    { 'content-type': 'application/jsonp' }, body, key()))
+  const rpc = { ...headers, 'content-type': 'application/x-amz-json-1.0', 'x-amzn-codewhisperer-optout': 'true' }
+  const runtime = prepareGatewayRequest('krs', '/', rpc, body, key())
+  assert.equal(runtime.headers['x-amzn-kiro-client-attribution'], 'synthetic')
+  assert.equal(runtime.headers['x-amzn-codewhisperer-optout'], 'true')
+  assert.equal(runtime.headers['x-amzn-kiro-attempt'], '1;max=1')
+  assert.doesNotMatch(JSON.stringify(runtime.headers), /private/)
+  const cps = prepareGatewayRequest('cps', '/', {
+    ...rpc, 'x-amz-target': 'KiroControlPlaneBearerService.GetUsageLimits'
+  }, body, key())
+  assert.equal(cps.headers['x-amzn-kiro-client-attribution'], undefined)
+  assert.equal(cps.headers['x-amzn-kiro-attempt'], undefined)
+  assert.equal(cps.headers['x-amzn-codewhisperer-optout'], undefined)
+})
+test('control plane errors preserve rate limits and diagnostics without private response metadata', async () => {
+  await temporary(async (settings, _file, storage) => {
+    let calls = 0
+    const service = new KeyGatewayService({
+      resolveKey: () => key(),
+      inspectClient: async () => ({ version: '1.7.76', supportsEndpointOverrides: true }),
+      settings,
+      usage: new KeyGatewayUsageStore(storage),
+      fetch: async () => {
+        calls++
+        return new Response('{}', { status: 429, headers: {
+          'x-amzn-errortype': 'ThrottlingException',
+          'retry-after': '2',
+          'x-amzn-kiro-ratelimit-retry-after': '1500',
+          'x-amzn-kiro-conversation-id': 'unrelated',
+          'set-cookie': 'private'
+        } })
+      }
+    })
+    try {
+      const started = await service.start({ keyId: 'k1' })
+      const response = await fetch(`http://127.0.0.1:${started.cpsPort}/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-amz-json-1.0',
+          'x-amz-target': 'KiroControlPlaneBearerService.GetUsageLimits'
+        },
+        body: '{}'
+      })
+      await response.text()
+      assert.equal(response.status, 429)
+      assert.equal(response.headers.get('x-amzn-errortype'), 'ThrottlingException')
+      assert.equal(response.headers.get('retry-after'), '2')
+      assert.equal(response.headers.get('x-amzn-kiro-ratelimit-retry-after'), '1500')
+      assert.equal(response.headers.get('x-amzn-kiro-conversation-id'), null)
+      assert.equal(response.headers.get('set-cookie'), null)
+      assert.equal(calls, 1)
+    } finally {
+      await service.stop()
+    }
+  })
+})
 test('unsupported clients fail before changing settings or starting listeners', async () => {
   await temporary(async (settings, file, storage) => {
     const service = new KeyGatewayService({
@@ -202,7 +281,7 @@ test('dual loopback servers preserve SSE bytes, count authoritative credits, swi
       'data: {"type":"response.output_text.delta","delta":"synthetic"}\n\ndata: {"type":"response.completed","response":{"usage":{"kiro:credits":{"value":0.375}}}}\n\n'
     const service = new KeyGatewayService({
       resolveKey: (id) => keys.get(id),
-      inspectClient: async () => ({ version: '1.6.42', supportsEndpointOverrides: true }),
+      inspectClient: async () => ({ version: '1.7.76', supportsEndpointOverrides: true }),
       settings,
       usage: new KeyGatewayUsageStore(storage),
       fetch: async (url, init) => {
@@ -216,9 +295,9 @@ test('dual loopback servers preserve SSE bytes, count authoritative credits, swi
                   controller.close()
                 }
               }),
-              { headers: { 'content-type': 'text/event-stream' } }
+              { headers: { 'content-type': 'text/event-stream', 'x-amzn-kiro-conversation-id': 'synthetic-conversation', 'set-cookie': 'private' } }
             )
-          : new Response('{"models":[]}')
+          : new Response('{"models":[]}', { headers: { 'x-amzn-requestid': 'synthetic-id' } })
       }
     })
     try {
@@ -232,6 +311,8 @@ test('dual loopback servers preserve SSE bytes, count authoritative credits, swi
         body: '{"profileArn":"OLD","model":"synthetic"}'
       })
       assert.equal(await chat.text(), sse)
+      assert.equal(chat.headers.get('x-amzn-kiro-conversation-id'), 'synthetic-conversation')
+      assert.equal(chat.headers.get('set-cookie'), null)
       assert.equal(requests[0].url, 'https://runtime.eu-west-1.kiro.dev/v1/responses')
       assert.equal((requests[0].init?.headers as Record<string, string>).TokenType, 'API_KEY')
       assert.equal(JSON.parse(requests[0].init!.body as string).profileArn, undefined)
@@ -245,6 +326,7 @@ test('dual loopback servers preserve SSE bytes, count authoritative credits, swi
         body: '{"origin":"AI_EDITOR"}'
       })
       await cpsResponse.text()
+      assert.equal(cpsResponse.headers.get('x-amzn-requestid'), 'synthetic-id')
       assert.equal(requests[1].url, 'https://management.us-east-1.kiro.dev/')
       assert.match((requests[1].init?.headers as Record<string, string>).Authorization, /_k2_/)
       const stats = service.statistics()

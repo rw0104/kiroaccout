@@ -6,7 +6,7 @@ import { CREW_ACCESS_CONTRACTS } from './crewAccessContracts'
 /** These closed-source CLI contracts were exercised with synthetic credentials.
  * New model IDs do not need entries here; this table is only for local storage ABI.
  */
-export const VERIFIED_CLI_ACCESS_VERSIONS: readonly string[] = Object.freeze(['3.1.0', '3.2.1', '3.8.2'])
+export const VERIFIED_CLI_ACCESS_VERSIONS: readonly string[] = Object.freeze(['3.1.0', '3.2.1', '3.8.2', '3.14.0'])
 
 export class ClientCompatibilityError extends Error {
   readonly code: 'unsupported-client-version' | 'unsupported-client-contract'
@@ -58,21 +58,25 @@ function sourceReader(bundleDirectory: string, platform: NodeJS.Platform = 'win3
   }
 }
 
+function matchingCrewContract(read: (path: string) => string, expectedVersion?: string) {
+  const coreDigest = crewAccessContractDigest(read)
+  return CREW_ACCESS_CONTRACTS.find(entry => entry.coreDigest === coreDigest &&
+    (expectedVersion === undefined || entry.verifiedVersion === expectedVersion))
+}
+
 /** Select by the actual access implementation, never by a permissive version range. */
-export function crewAccessContractFiles(bundleDirectory: string, platform: NodeJS.Platform = 'win32'): readonly string[] {
+export function crewAccessContractFiles(bundleDirectory: string, platform: NodeJS.Platform = 'win32', expectedVersion?: string): readonly string[] {
   try {
-    const coreDigest = crewAccessContractDigest(sourceReader(bundleDirectory, platform))
-    const contract = CREW_ACCESS_CONTRACTS.find(entry => entry.coreDigest === coreDigest)
+    const contract = matchingCrewContract(sourceReader(bundleDirectory, platform), expectedVersion)
     if (!contract) throw new Error()
     return contract.files
   } catch { throw new ClientCompatibilityError('unsupported-client-contract') }
 }
 
-export function assertCrewAccessContract(bundleDirectory: string, platform: NodeJS.Platform = 'win32'): void {
+export function assertCrewAccessContract(bundleDirectory: string, platform: NodeJS.Platform = 'win32', expectedVersion?: string): void {
   try {
     const read = sourceReader(bundleDirectory, platform)
-    const coreDigest = crewAccessContractDigest(read)
-    const contract = CREW_ACCESS_CONTRACTS.find(entry => entry.coreDigest === coreDigest)
+    const contract = matchingCrewContract(read, expectedVersion)
     if (!contract || crewAccessContractDigest(read, contract.files) !== contract.digest) throw new Error()
   } catch { throw new ClientCompatibilityError('unsupported-client-contract') }
 }

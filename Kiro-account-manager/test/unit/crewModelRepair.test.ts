@@ -13,7 +13,7 @@ import { CrewModelRepairService, type CrewRepairInstallation } from '../../src/m
 
 const resourcesRoot = fileURLToPath(new URL('../../resources/crew-model-repair', import.meta.url))
 const originals = fileURLToPath(new URL('../fixtures/crew-model-repair/0.12.2/src/kiro_crew', import.meta.url))
-function nativeFixture(t: test.TestContext) {
+function nativeFixture(t: test.TestContext, version = '0.14.2') {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'crew-native-catalog-')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const install = join(root, 'official'), bundleDirectory = join(install, 'resources/backend-dist/kirocrew-backend')
@@ -21,7 +21,9 @@ function nativeFixture(t: test.TestContext) {
   mkdirSync(packageRoot, { recursive: true })
   const localResources = join(root, 'resources'); cpSync(resourcesRoot, localResources, { recursive: true })
   const manifest = JSON.parse(readFileSync(join(localResources, 'manifest.json'), 'utf8'))
-  for (const check of manifest.upstreamContracts[0].checks) {
+  const contract = manifest.upstreamContracts.find((item: { testedVersion: string }) => item.testedVersion === version)
+  assert.ok(contract, `missing native Crew ${version} contract`)
+  for (const check of contract.checks) {
     const target = join(packageRoot, check.target), content = `SYNTHETIC_NATIVE_MODEL_CONTRACT:${check.target}`
     mkdirSync(dirname(target), { recursive: true }); writeFileSync(target, content)
     check.sha256 = createHash('sha256').update(content).digest('hex')
@@ -29,14 +31,33 @@ function nativeFixture(t: test.TestContext) {
   writeFileSync(join(localResources, 'manifest.json'), JSON.stringify(manifest))
   const executablePath = join(install, 'KiroCrew.exe'), pythonExecutable = join(bundleDirectory, 'python.exe')
   writeFileSync(executablePath, 'SYNTHETIC_APPLICATION'); writeFileSync(pythonExecutable, 'SYNTHETIC_PYTHON')
-  const installation: CrewRepairInstallation = { executablePath, pythonExecutable, bundleDirectory, version: '0.14.2', revision: 'native-generation' }
+  const installation: CrewRepairInstallation = { executablePath, pythonExecutable, bundleDirectory, version, revision: 'native-generation' }
   let running = false
   const service = new CrewModelRepairService({ resourcesRoot: localResources, backupRoot: join(root, 'backups'),
     installation: async () => installation, assertStopped: async () => {
       if (running) throw Object.assign(new Error('client-running'), { code: 'client-running' })
     }, replace: () => { throw new Error('Native catalog must never be patched') } })
-  return { root, packageRoot, installation, service, setRunning: () => { running = true }, checks: manifest.upstreamContracts[0].checks }
+  return { root, packageRoot, installation, service, setRunning: () => { running = true }, checks: contract.checks }
 }
+
+test('Crew 0.17.0 accepts only the matching native model bundle and never offers a legacy repair', async t => {
+  const f = nativeFixture(t, '0.17.0')
+  const ready = await f.service.inspectReadiness()
+  assert.equal(ready.status, 'upstream-fixed')
+  assert.equal(ready.ready, true)
+  assert.equal(ready.canRepair, false)
+  assert.equal(ready.canRestore, false)
+  f.installation.version = '0.17.1'
+  assert.equal((await f.service.inspectReadiness()).ready, false)
+  f.installation.version = '0.17.0'
+  const compressed = f.checks.find((check: { target: string }) => check.target.endsWith('.js.br'))
+  writeFileSync(join(f.packageRoot, compressed.target), 'SYNTHETIC_OTHER_FRONTEND')
+  const changed = await f.service.inspect()
+  assert.equal(changed.status, 'unsupported')
+  assert.equal(changed.canRepair, false)
+  assert.equal(changed.canRestore, false)
+  assert.equal(existsSync(join(f.root, 'backups')), false)
+})
 
 test('verified native Crew catalogs need no patch, backup, restore or client shutdown', async t => {
   const f = nativeFixture(t)

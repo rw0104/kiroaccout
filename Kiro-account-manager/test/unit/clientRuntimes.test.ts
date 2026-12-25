@@ -92,12 +92,16 @@ test('CLI 3.8.2 discovery uses a system installation when the per-user registrat
   assert.equal(f.writes.length, 0)
 })
 
-test('CLI discovery preserves a valid per-user installation ahead of the system installation', async t => {
+test('CLI 3.14.0 discovery preserves a valid per-user installation ahead of the system installation', async t => {
   const f = fixture(t)
   const user = f.install('user-cli', 'cli'), system = f.install('system-cli', 'cli')
   f.deps.readCliInstallations = async () => ({ user: dirname(user), system: dirname(system) })
   f.deps.readLocalDataHome = async () => join(f.directory, 'local')
-  assert.ok(await f.registry.get('cli'))
+  f.probe(async () => ({ valid: true, publisher: 'CN=Amazon Web Services, Inc.', version: '3.14.0' }))
+  const runtime = await f.registry.get('cli')
+  assert.equal(runtime?.version, '3.14.0')
+  assert.ok(runtime?.adapter)
+  assert.equal(f.writes.length, 0)
   assert.deepEqual(f.probed, [user])
 })
 

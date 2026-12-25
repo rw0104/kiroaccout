@@ -1,6 +1,6 @@
 import { applyEdits, modify, parse, parseTree, type ParseError } from 'jsonc-parser'
 import { isNewerVersion } from '../shared/version'
-import type { KiroMemoryLocation, KiroMemoryMode, KiroSettingsTargetInfo } from '../shared/kiroSettings'
+import type { KiroMemoryMode, KiroSettingsCapabilities, KiroSettingsTargetInfo } from '../shared/kiroSettings'
 import { resolveKiroSettingsPath } from './kiroSettingsPath'
 
 export class KiroSettingsError extends Error {}
@@ -10,6 +10,7 @@ const FIELD_NAMES = {
   agentAutonomy: 'kiroAgent.agentAutonomy',
   enableDebugLogs: 'kiroAgent.enableDebugLogs',
   enableTabAutocomplete: 'kiroAgent.enableTabAutocomplete',
+  autoCompactionThreshold: 'kiroAgent.compaction.autoCompactionThreshold',
   enableCodebaseIndexing: 'kiroAgent.enableCodebaseIndexing',
   usageSummary: 'kiroAgent.usageSummary',
   codeReferences: 'kiroAgent.codeReferences.referenceTracker',
@@ -61,6 +62,10 @@ function validateSetting(field: SettingField, value: unknown): void {
   const invalid = (): never => { throw new KiroSettingsError('Kiro 设置值无效，请检查所选设置后重试；原文件未更改。') }
   if (field === 'memory') {
     if (!MEMORY_MODES.includes(value as KiroMemoryMode)) invalid()
+  } else if (field === 'autoCompactionThreshold') {
+    if (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 80)) {
+      throw new KiroSettingsError('自动压缩阈值应为 0 到 80 之间的数字，留空可使用模型默认值。')
+    }
   } else if (STRING_FIELDS.has(field)) {
     if (typeof value !== 'string' || value.length > 4096) invalid()
   } else if (ARRAY_FIELDS.has(field)) {
@@ -70,15 +75,15 @@ function validateSetting(field: SettingField, value: unknown): void {
   } else if (typeof value !== 'boolean') invalid()
 }
 
-export function kiroMemoryLocation(version: string | undefined): KiroMemoryLocation {
-  // From 1.4.236 the IDE delegates Memory preferences to the agent.
-  if (!isNewerVersion(version, '0.0.0')) return 'unknown'
-  return isNewerVersion('1.4.236', version) ? 'settings-file' : 'ide'
-}
-
-/** Reviewer first appeared in IDE 1.6.8; unknown installations are read-only. */
-export function kiroReviewerSupported(version: string | undefined): boolean {
-  return isNewerVersion(version, '0.0.0') && !isNewerVersion('1.6.8', version)
+/** Unknown installations cannot change version-specific settings. */
+export function kiroSettingsCapabilities(version: string | undefined): KiroSettingsCapabilities {
+  const known = isNewerVersion(version, '0.0.0')
+  return {
+    memoryLocation: !known ? 'unknown' : isNewerVersion('1.4.236', version) ? 'settings-file' : 'ide',
+    reviewerSupported: known && !isNewerVersion('1.6.8', version),
+    tabAutocompleteSupported: known && isNewerVersion('1.7.54', version),
+    compactionSupported: known && !isNewerVersion('1.7.76', version)
+  }
 }
 
 type VersionTarget = Pick<KiroSettingsTargetInfo, 'type' | 'instanceId'>
@@ -98,14 +103,14 @@ export function shareKiroVersionInspection(inspect: (target: VersionTarget) => P
   }
 }
 
-export function readKiroSettingsDocument(content: string, memoryLocation: KiroMemoryLocation = 'settings-file', reviewerSupported = false): Record<string, unknown> {
+export function readKiroSettingsDocument(content: string, capabilities: KiroSettingsCapabilities): Record<string, unknown> {
   const parsed = parseKiroSettingsObject(content)
   const result: Record<string, unknown> = {}
   for (const [field, key] of Object.entries(FIELD_NAMES)) result[field] = parsed[key]
   for (const field of ARRAY_FIELDS) result[field] ??= []
   validateSetting('ignoreFiles', result.ignoreFiles)
   result.trustedTools ??= {}
-  if (memoryLocation === 'settings-file') {
+  if (capabilities.memoryLocation === 'settings-file') {
     result.memory ??= 'off'
     validateSetting('memory', result.memory)
   } else {
@@ -113,28 +118,41 @@ export function readKiroSettingsDocument(content: string, memoryLocation: KiroMe
   }
   result.workflowsEnabled ??= false
   validateSetting('workflowsEnabled', result.workflowsEnabled)
-  if (reviewerSupported) {
+  if (capabilities.reviewerSupported) {
     result.codeReviewEnabled ??= false
     validateSetting('codeReviewEnabled', result.codeReviewEnabled)
   } else {
     delete result.codeReviewEnabled
   }
+  if (!capabilities.tabAutocompleteSupported) delete result.enableTabAutocomplete
+  if (capabilities.compactionSupported) {
+    result.autoCompactionThreshold ??= null
+    validateSetting('autoCompactionThreshold', result.autoCompactionThreshold)
+  } else {
+    delete result.autoCompactionThreshold
+  }
   return result
 }
 
 /** Edit only supplied known settings; retain unknown keys, comments and formatting. */
-export function updateKiroSettingsDocument(content: string, updates: unknown, memoryLocation: KiroMemoryLocation = 'settings-file', reviewerSupported = false): string {
+export function updateKiroSettingsDocument(content: string, updates: unknown, capabilities: KiroSettingsCapabilities): string {
   const parsed = parseKiroSettingsObject(content)
   if (!object(updates)) throw new KiroSettingsError('Kiro 设置更新必须是对象；原文件未更改。')
   const changes: Array<[SettingField, unknown]> = []
   for (const [field, value] of Object.entries(updates)) {
     if (!Object.hasOwn(FIELD_NAMES, field)) throw new KiroSettingsError('包含不支持的 Kiro 设置；原文件未更改。')
     if (value === undefined) continue
-    if (field === 'memory' && memoryLocation !== 'settings-file') {
+    if (field === 'memory' && capabilities.memoryLocation !== 'settings-file') {
       throw new KiroSettingsError('请在所选 Kiro IDE 中更改记忆设置。新版使用 Memories 侧栏顶部的齿轮。')
     }
-    if (field === 'codeReviewEnabled' && !reviewerSupported) {
+    if (field === 'codeReviewEnabled' && !capabilities.reviewerSupported) {
       throw new KiroSettingsError('所选 Kiro IDE 尚未确认支持 Reviewer，请升级到 1.6.8 或更新版本后重试。')
+    }
+    if (field === 'enableTabAutocomplete' && !capabilities.tabAutocompleteSupported) {
+      throw new KiroSettingsError('无法确认所选 IDE 支持 Tab 自动补全。Kiro IDE 1.7.54 起已停用此功能。')
+    }
+    if (field === 'autoCompactionThreshold' && !capabilities.compactionSupported) {
+      throw new KiroSettingsError('自动压缩阈值需要检测到 Kiro IDE 1.7.76 或更新版本。')
     }
     validateSetting(field as SettingField, value)
     if (field === 'ignoreFiles' && Array.isArray(value) && value.some((name: string) =>

@@ -77,7 +77,7 @@ import { registerProxyPoolIpcHandlers } from './ipc/proxyPool'
 import { createWindowsKiroInstanceService, KiroInstanceError } from './kiroInstances'
 import { createWindowsKiroRuntime } from './kiroInstanceWindows'
 import { createWindowsKiroInstallationDiscovery } from './kiroInstanceDiscovery'
-import { readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject, resolveKiroSettingsTarget, kiroSettingsFailure, kiroMemoryLocation, kiroReviewerSupported, shareKiroVersionInspection } from './kiroSettings'
+import { readKiroSettingsDocument, updateKiroSettingsDocument, parseKiroSettingsObject, resolveKiroSettingsTarget, kiroSettingsFailure, kiroSettingsCapabilities, shareKiroVersionInspection } from './kiroSettings'
 import { createSteeringFiles, steeringFileFailure } from './steeringFiles'
 import { requireTrustedMainWindow } from './trustedIpc'
 import { isMcpCommandServer, type KiroSettingsTarget, type McpCommandServer } from '../shared/kiroSettings'
@@ -1556,7 +1556,7 @@ function setupClientSwitching(): void {
     account: getClientProjectionAccess, runtime: target => runtimes.get(target), projection, bindings,
     // ClientRuntimeRegistry prefixes each authentication domain with its client target.
     independentAuthDomains: true,
-    inspectModels: runtime => process.platform === 'darwin' && runtime.version === '0.14.2'
+    inspectModels: runtime => process.platform === 'darwin' && (runtime.version === '0.14.2' || runtime.version === '0.17.0')
       ? Promise.resolve({ status: 'upstream-fixed', ready: true, canRepair: false, canRestore: false, version: runtime.version,
         message: '此版本使用官方原生模型目录，无需修复。', messageEn: 'This version uses the official native model catalog.' }) : modelActions.readiness(),
     beginModelOperation: target => {
@@ -5780,10 +5780,8 @@ app.whenReady().then(async () => {
       const target = { type: selected.type, instanceId: selected.instanceId, label: selected.label, settingsPath: kiroSettingsPath }
       const kiroMcpUserPath = path.join(homeDir, '.kiro', 'settings', 'mcp.json')
       
-      const version = await inspectKiroSettingsVersion(selected)
-      const memoryLocation = kiroMemoryLocation(version)
-      const reviewerSupported = kiroReviewerSupported(version)
-      const settings = readKiroSettingsDocument(fs.existsSync(kiroSettingsPath) ? fs.readFileSync(kiroSettingsPath, 'utf-8') : '', memoryLocation, reviewerSupported)
+      const capabilities = kiroSettingsCapabilities(await inspectKiroSettingsVersion(selected))
+      const settings = readKiroSettingsDocument(fs.existsSync(kiroSettingsPath) ? fs.readFileSync(kiroSettingsPath, 'utf-8') : '', capabilities)
       let mcpConfig = { mcpServers: {} }
       let steeringFiles: string[] = []
       
@@ -5797,7 +5795,7 @@ app.whenReady().then(async () => {
       // 读取 Steering 文件列表
       if (target.type === 'default') steeringFiles = createSteeringFiles(homeDir).list()
       
-      return { settings, memoryLocation, reviewerSupported, mcpConfig, steeringFiles, target: { ...target, settingsPath: kiroSettingsPath } }
+      return { settings, ...capabilities, mcpConfig, steeringFiles, target: { ...target, settingsPath: kiroSettingsPath } }
     } catch (error) {
       return { error: kiroSettingsFailure(error) }
     }
@@ -5858,11 +5856,11 @@ app.whenReady().then(async () => {
         resolveInstance: id => kiroInstanceService.resolveSettingsTarget(id)
       })
       const kiroSettingsPath = selected.settingsPath
-      const version = settings && (Object.hasOwn(settings, 'memory') || Object.hasOwn(settings, 'codeReviewEnabled'))
+      const versioned = ['memory', 'codeReviewEnabled', 'enableTabAutocomplete', 'autoCompactionThreshold']
+      const version = settings && versioned.some(key => Object.hasOwn(settings, key))
         ? await inspectKiroSettingsVersion(selected) : undefined
-      const memoryLocation = settings && Object.hasOwn(settings, 'memory') ? kiroMemoryLocation(version) : undefined
       const content = fs.existsSync(kiroSettingsPath) ? fs.readFileSync(kiroSettingsPath, 'utf-8') : ''
-      const updated = updateKiroSettingsDocument(content, settings, memoryLocation, kiroReviewerSupported(version))
+      const updated = updateKiroSettingsDocument(content, settings, kiroSettingsCapabilities(version))
       if (updated === content) return { success: true }
       
       // 确保目录存在

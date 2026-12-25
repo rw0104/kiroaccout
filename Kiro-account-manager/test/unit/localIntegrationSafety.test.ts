@@ -41,6 +41,9 @@ test('interactive client launch quotes executable paths and arguments rather tha
 test('gateway compatibility requires the verified version and actual endpoint-reader pattern', () => {
   const caller = 'let t=Ago.workspace.getConfiguration("codewhisperer.config");t.inspect(e);qMe=_go("krsEndpoints");HMe=_go("cpsEndpoints");controlPlaneEndpoint'
   assert.equal(supportsGatewayOverrides('1.6.42', caller), true)
+  assert.equal(supportsGatewayOverrides('1.7.76', caller), true)
+  assert.equal(supportsGatewayOverrides('1.7.77', caller), false)
+  assert.equal(supportsGatewayOverrides('1.7.76', caller.replace('t.inspect(e)', '')), false)
   assert.equal(supportsGatewayOverrides('1.6.43', caller), false)
   assert.equal(supportsGatewayOverrides('1.6.42', 'krsEndpoints cpsEndpoints controlPlaneEndpoint'), false)
 })

@@ -18,7 +18,34 @@ import {
 
 const exec = promisify(execFile)
 const digest = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
-const MAC_CLI_382_SHA256 = '0b0e049ba806d02b7e9f40aa97db5eb14774c1b52aaccc34cf02a6ea22fa9bb7'
+// Pin the universal executable itself, independently of the download archive.
+const MAC_CLI_SHA256 = new Map([
+  ['3.8.2', '0b0e049ba806d02b7e9f40aa97db5eb14774c1b52aaccc34cf02a6ea22fa9bb7'],
+  ['3.14.0', '670705ce3172a67d0c95cb6e47c49d6a4d06aac2ea965c3661fdc34387483655']
+])
+const MAC_CREW_VERSIONS = ['0.14.2', '0.17.0'] as const
+
+function crewPackageVersion(packages: string): string {
+  // Multiple dist-info directories can appear during an in-place upgrade.
+  const entries = readdirSync(packages, { withFileTypes: true })
+    .filter(entry => /^kirocrew-.*\.dist-info$/i.test(entry.name))
+  const version = MAC_CREW_VERSIONS.find(candidate => entries[0]?.name === `kirocrew-${candidate}.dist-info`)
+  if (entries.length !== 1 || !version || !entries[0].isDirectory() || entries[0].isSymbolicLink())
+    throw new ClientCompatibilityError('unsupported-client-version')
+  return version
+}
+
+function verifyCrewMetadata(path: string, version: string): void {
+  if (!regular(path) || lstatSync(path).size > 1024 * 1024)
+    throw new ClientCompatibilityError('unsupported-client-contract')
+  const headers = readFileSync(path, 'utf8').split(/\r?\n\r?\n/, 1)[0].split(/\r?\n/)
+  const names = headers.filter(line => /^name:/i.test(line))
+  const versions = headers.filter(line => /^version:/i.test(line))
+  if (names.length !== 1 || names[0] !== 'Name: kirocrew' ||
+      versions.length !== 1 || versions[0] !== `Version: ${version}`)
+    throw new ClientCompatibilityError('unsupported-client-contract')
+}
+
 async function fileDigest(path: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(path)) hash.update(chunk)
@@ -37,6 +64,9 @@ interface MacInstallation {
   backend?: string
   python?: string
   packages?: string
+  packageVersion?: string
+  metadata?: string
+  plist?: string
 }
 interface MacCache {
   runtime: ClientSwitchRuntime
@@ -46,7 +76,7 @@ interface MacCache {
   stamp: string
 }
 
-/** Mac contracts are pinned independently of Windows. CLI 3.8.2's native auth store is SQLite. */
+/** Mac contracts are pinned independently of Windows. */
 export class MacClientRuntimeRegistry {
   private readonly deps: ClientRuntimeDependencies
   private readonly home: string
@@ -79,11 +109,16 @@ export class MacClientRuntimeRegistry {
       join(resources, 'backend-dist/kirocrew-backend')
     ].find((directory) => regular(join(directory, 'bin/python3.12')))
     if (!backend) throw new ClientCompatibilityError('unsupported-client-contract')
+    const packages = join(backend, 'lib/python3.12/site-packages')
+    const packageVersion = crewPackageVersion(packages)
     return {
       executable: realpathSync(executable),
       backend,
       python: join(backend, 'bin/python3.12'),
-      packages: join(backend, 'lib/python3.12/site-packages')
+      packages,
+      packageVersion,
+      metadata: join(packages, `kirocrew-${packageVersion}.dist-info/METADATA`),
+      plist: join(dirname(dirname(executable)), 'Info.plist')
     }
   }
 
@@ -105,26 +140,22 @@ export class MacClientRuntimeRegistry {
   private files(installation: MacInstallation, target: ExternalClientTarget): string[] {
     if (target === 'cli') return [installation.executable]
     const packages = installation.packages!
-    const metadata = readdirSync(packages, { withFileTypes: true }).filter(
-      (entry) =>
-        /^kirocrew-0\.14\.2\.dist-info$/.test(entry.name) &&
-        entry.isDirectory() &&
-        !entry.isSymbolicLink()
-    )
-    if (metadata.length !== 1) throw new ClientCompatibilityError('unsupported-client-version')
     const modules = this.deps.verifyCompatibility
       ? CREW_ACCESS_CONTRACT_FILES
-      : crewAccessContractFiles(installation.backend!, 'darwin')
+      : crewAccessContractFiles(installation.backend!, 'darwin', installation.packageVersion)
     return [
       installation.executable,
       installation.python!,
-      join(packages, metadata[0].name, 'METADATA'),
+      installation.plist!,
+      installation.metadata!,
       this.deps.helperPath,
       ...modules.map((file) => join(packages, 'kiro_crew', file))
     ]
   }
 
-  private stamp(files: string[]): string {
+  private stamp(files: string[], installation: MacInstallation): string {
+    if (installation.packages && crewPackageVersion(installation.packages) !== installation.packageVersion)
+      throw new Error('runtime-changed')
     return digest(
       JSON.stringify(
         files.map((path) => {
@@ -173,7 +204,7 @@ export class MacClientRuntimeRegistry {
                 [
                   '-c',
                   'Print :CFBundleShortVersionString',
-                  join(dirname(dirname(executable)), 'Info.plist')
+                  installation.plist!
                 ],
                 { timeout: 5000, maxBuffer: 4096 }
               )
@@ -183,20 +214,16 @@ export class MacClientRuntimeRegistry {
     if (!probe.valid || !/Amazon|AMZN Mobile/i.test(probe.publisher))
       throw new Error('unverified-publisher')
     if (target === 'cli') {
-      if (probe.version !== '3.8.2')
+      const expected = MAC_CLI_SHA256.get(probe.version)
+      if (!expected)
         throw new ClientCompatibilityError('unsupported-client-version', probe.version)
-      if (!this.deps.verifyCompatibility && (await fileDigest(executable)) !== MAC_CLI_382_SHA256)
+      if (!this.deps.verifyCompatibility && (await fileDigest(executable)) !== expected)
         throw new ClientCompatibilityError('unsupported-client-contract')
     } else {
-      if (probe.version !== '0.14.2')
+      if (probe.version !== installation.packageVersion)
         throw new ClientCompatibilityError('unsupported-client-version', probe.version)
-      const metadata = readFileSync(
-        join(installation.packages!, 'kirocrew-0.14.2.dist-info/METADATA'),
-        'utf8'
-      )
-      if (!/^Name: kirocrew\r?$/m.test(metadata) || !/^Version: 0\.14\.2\r?$/m.test(metadata))
-        throw new ClientCompatibilityError('unsupported-client-contract')
-      if (!this.deps.verifyCompatibility) assertCrewAccessContract(installation.backend!, 'darwin')
+      verifyCrewMetadata(installation.metadata!, probe.version)
+      if (!this.deps.verifyCompatibility) assertCrewAccessContract(installation.backend!, 'darwin', probe.version)
     }
     await this.deps.verifyCompatibility?.(target, executable, probe.version)
     return probe.version
@@ -207,9 +234,9 @@ export class MacClientRuntimeRegistry {
     const previous = this.configuration(target),
       installation = this.installation(candidate, target),
       files = this.files(installation, target),
-      before = this.stamp(files)
+      before = this.stamp(files, installation)
     await this.inspect(installation, target)
-    if (this.configuration(target) !== previous || this.stamp(files) !== before)
+    if (this.configuration(target) !== previous || this.stamp(files, installation) !== before)
       throw new Error('client-configuration-changed')
     this.deps.writeConfig(target, { executablePath: installation.executable })
     this.cache.delete(target)
@@ -223,12 +250,12 @@ export class MacClientRuntimeRegistry {
     if (!candidate) return undefined
     const installation = this.installation(candidate, target),
       files = this.files(installation, target),
-      stamp = this.stamp(files)
+      stamp = this.stamp(files, installation)
     const cached = this.cache.get(target)
     if (cached?.stamp === stamp && cached.config === configuration) return cached.runtime
     this.cache.delete(target)
     const version = await this.inspect(installation, target)
-    if (this.configuration(target) !== configuration || this.stamp(files) !== stamp)
+    if (this.configuration(target) !== configuration || this.stamp(files, installation) !== stamp)
       throw new Error('client-configuration-changed')
     const dataHome =
       config?.dataHome ??
@@ -283,7 +310,7 @@ export class MacClientRuntimeRegistry {
         try {
           if (
             cached.config === this.configuration(target) &&
-            cached.stamp === this.stamp(cached.files)
+            cached.stamp === this.stamp(cached.files, cached.installation)
           )
             return cached.runtime.adapter
         } catch {

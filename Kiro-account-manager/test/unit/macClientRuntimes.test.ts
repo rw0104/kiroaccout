@@ -11,7 +11,9 @@ import {
 } from '../../src/main/clientRuntimes.ts'
 import { CREW_ACCESS_CONTRACT_FILES } from '../../src/main/clientCompatibility.ts'
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, {
+  arch = 'arm64', crewVersion = '0.14.2', directoryVersion = crewVersion
+} = {}) {
   const isolated = fileURLToPath(new URL('../../../.local/isolated/', import.meta.url))
   mkdirSync(isolated, { recursive: true })
   const base = realpathSync(isolated)
@@ -31,7 +33,7 @@ function fixture(t: TestContext) {
   let version = '3.8.2'
   const deps: ClientRuntimeDependencies = {
     platform: 'darwin',
-    arch: 'arm64',
+    arch,
     home: root,
     env: {},
     helperPath: helper,
@@ -42,7 +44,7 @@ function fixture(t: TestContext) {
     probeExecutable: async (_path, target) => ({
       valid: true,
       publisher: 'Developer ID Application: AMZN Mobile LLC (94KV3E626L)',
-      version: target === 'cli' ? version : '0.14.2'
+      version: target === 'cli' ? version : crewVersion
     }),
     verifyCompatibility: async () => {},
     processRunning: async () => running
@@ -52,12 +54,12 @@ function fixture(t: TestContext) {
   const app = join(root, 'Applications/KiroCrew.app')
   const crew = join(app, 'Contents/MacOS/KiroCrew')
   put(crew, 'synthetic Mac Crew')
-  const backend = join(app, 'Contents/Resources/backend-dist/kirocrew-backend-arm64')
+  const plist = join(app, 'Contents/Info.plist')
+  put(plist, crewVersion)
+  const backend = join(app, `Contents/Resources/backend-dist/kirocrew-backend-${arch}`)
   put(join(backend, 'bin/python3.12'), 'synthetic Python, never executed')
-  put(
-    join(backend, 'lib/python3.12/site-packages/kirocrew-0.14.2.dist-info/METADATA'),
-    'Name: kirocrew\nVersion: 0.14.2\n'
-  )
+  const metadata = (version: string) => join(backend, `lib/python3.12/site-packages/kirocrew-${version}.dist-info/METADATA`)
+  put(metadata(directoryVersion), `Name: kirocrew\nVersion: ${directoryVersion}\n`)
   for (const file of CREW_ACCESS_CONTRACT_FILES)
     put(join(backend, 'lib/python3.12/site-packages/kiro_crew', file), '# synthetic contract')
   return {
@@ -66,6 +68,8 @@ function fixture(t: TestContext) {
     crew,
     app,
     backend,
+    metadata,
+    plist,
     configs,
     deps,
     put,
@@ -142,6 +146,72 @@ test('unverified Mac CLI versions are blocked independently of the Windows versi
   f.version('3.2.1')
   await assert.rejects(() => f.registry.get('cli'), /unsupported-client-version/)
   assert.equal(f.configs.size, 0)
+})
+
+test('Mac CLI 3.14.0 and Crew 0.17.0 pass their own installation checks on both universal architectures', async (t) => {
+  for (const arch of ['x64', 'arm64']) {
+    const f = fixture(t, { arch, crewVersion: '0.17.0' })
+    f.version('3.14.0')
+    const checked: string[] = []
+    const registry = new ClientRuntimeRegistry({
+      ...f.deps,
+      verifyCompatibility: async (target, _path, version) => { checked.push(`${target}:${version}`) }
+    })
+    assert.equal((await registry.get('cli'))?.version, '3.14.0')
+    const crew = await registry.crewInstallation()
+    assert.equal(crew?.version, '0.17.0')
+    assert.equal(crew?.bundleDirectory, f.backend)
+    assert.deepEqual(checked, ['cli:3.14.0', 'crew:0.17.0'])
+    await registry.configure('crew', f.app)
+    assert.equal(f.configs.get('crew')?.executablePath, f.crew)
+  }
+})
+
+test('Mac CLI rejects unpinned versions and mismatched executable hashes', async (t) => {
+  const f = fixture(t)
+  for (const version of ['3.14.1', '3.13.0', '3.14.0-beta.1', 'toString']) {
+    f.version(version)
+    await assert.rejects(() => f.registry.configure('cli', f.cli), /unsupported-client-version/)
+  }
+  const registry = new ClientRuntimeRegistry({ ...f.deps, verifyCompatibility: undefined })
+  for (const version of ['3.8.2', '3.14.0']) {
+    f.version(version)
+    await assert.rejects(() => registry.configure('cli', f.cli), /unsupported-client-contract/)
+  }
+  assert.equal(f.configs.size, 0)
+})
+
+test('Mac Crew requires one package and matching bundle, directory and METADATA versions', async (t) => {
+  for (const [crewVersion, directoryVersion] of [['0.17.0', '0.14.2'], ['0.14.2', '0.17.0'], ['0.17.1', '0.17.1']]) {
+    const f = fixture(t, { crewVersion, directoryVersion })
+    await assert.rejects(() => f.registry.configure('crew', f.app), /unsupported-client-version/)
+    assert.equal(f.configs.size, 0)
+  }
+  for (const badMetadata of [
+    'Name: kirocrew\nVersion: 0.14.2\n',
+    'Name: different\nVersion: 0.17.0\n',
+    'Name: kirocrew\nVersion: 0.17.0\nVersion: 0.14.2\n',
+    'Name: kirocrew\n\nVersion: 0.17.0\n'
+  ]) {
+    const f = fixture(t, { crewVersion: '0.17.0' })
+    f.put(f.metadata('0.17.0'), badMetadata)
+    await assert.rejects(() => f.registry.configure('crew', f.app), /unsupported-client-contract/)
+    assert.equal(f.configs.size, 0)
+  }
+  const mixed = fixture(t)
+  mixed.put(mixed.metadata('0.17.0'), 'Name: kirocrew\nVersion: 0.17.0\n')
+  await assert.rejects(() => mixed.registry.get('crew'), /unsupported-client-version/)
+})
+
+test('Mac Crew invalidates cached installations when the package list or app version changes', async (t) => {
+  for (const change of ['plist', 'package']) {
+    const f = fixture(t)
+    const runtime = await f.registry.get('crew')
+    assert.ok(runtime)
+    if (change === 'plist') f.put(f.plist, 'Changed to 0.17.0')
+    else f.put(f.metadata('0.17.0'), 'Name: kirocrew\nVersion: 0.17.0\n')
+    assert.equal(f.registry.adapter(runtime.id), undefined)
+  }
 })
 
 test('configuration and signed-resource changes invalidate a cached Mac adapter', async (t) => {

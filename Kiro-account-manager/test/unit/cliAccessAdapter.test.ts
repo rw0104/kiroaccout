@@ -298,6 +298,26 @@ test('Enterprise JSON preserves its validated organization start URL and profile
   }
 })
 
+test('CLI 3.14.0 retains the IdC profile in state across native serialization and detects external changes', async t => {
+  const f = fixture(t)
+  for (const provider of ['Enterprise', 'BuilderId']) {
+    const path = join(f.dir, provider, 'data.sqlite3')
+    const credential = access({ provider, authMethod: 'IdC', region: 'us-east-1',
+      ...(provider === 'Enterprise' ? { startUrl: 'https://synthetic-team.awsapps.com/start' } : {}) })
+    const adapter = createCliAccessAdapter({ databasePath: path, authDomainId: provider, cliVersion: '3.14.0' })
+    const revision = await adapter.write(credential, await adapter.readRevision(), guard, contextFor(credential))
+    assert.deepEqual(stateProfile(path), { arn: credential.profileArn, profile_name: '' })
+    const native = nativeSerialization(path, idcKey, 'SYNTHETIC_GENERATION')
+    delete native.profile_arn
+    mutate(path, db => db.prepare('UPDATE auth_kv SET value=? WHERE key=?').run(JSON.stringify(native), idcKey))
+    assert.equal(await adapter.readRevision(), revision)
+    seedState(path, JSON.stringify({ arn: 'SYNTHETIC_OTHER_PROFILE', profile_name: '' }))
+    await assert.rejects(adapter.write(credential, revision, guard, contextFor(credential)), isError('target-changed'))
+    assert.deepEqual(stateProfile(path), { arn: 'SYNTHETIC_OTHER_PROFILE', profile_name: '' })
+  }
+  assert.ok(JSON.parse(cliAccessPayload(access(), '3.14.0').value).profile_arn)
+})
+
 test('Enterprise rejects missing, Builder portal and malicious organization URLs before creating target files', async t => {
   const f = fixture(t)
   const adapter = createCliAccessAdapter({ databasePath: f.path, authDomainId: 'synthetic-enterprise' })

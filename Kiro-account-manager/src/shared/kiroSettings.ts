@@ -12,9 +12,14 @@ export interface KiroSettingsTargetInfo {
   settingsPath: string
 }
 
-export interface KiroSettingsReadResult {
-  memoryLocation?: KiroMemoryLocation
-  reviewerSupported?: boolean
+export interface KiroSettingsCapabilities {
+  memoryLocation: KiroMemoryLocation
+  reviewerSupported: boolean
+  tabAutocompleteSupported: boolean
+  compactionSupported: boolean
+}
+
+export interface KiroSettingsReadResult extends Partial<KiroSettingsCapabilities> {
   settings?: Record<string, unknown>
   mcpConfig?: { mcpServers: Record<string, unknown> }
   steeringFiles?: string[]

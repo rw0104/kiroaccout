@@ -152,7 +152,7 @@ export class ClientRuntimeRegistry {
 
   private async verifyCompatibility(target: ExternalClientTarget, executablePath: string, version: string): Promise<void> {
     if (this.deps.verifyCompatibility) await this.deps.verifyCompatibility(target, executablePath, version)
-    else if (target === 'crew') assertCrewAccessContract(join(dirname(executablePath), 'resources/backend-dist/kirocrew-backend'))
+    else if (target === 'crew') assertCrewAccessContract(join(dirname(executablePath), 'resources/backend-dist/kirocrew-backend'), 'win32', version)
   }
 
   private async powershell(script: string, extra: Record<string, string> = {}): Promise<string> {
@@ -298,7 +298,7 @@ export class ClientRuntimeRegistry {
     const id = `${target}:${hash(verified.path.toLowerCase()).slice(0, 24)}`
     const domain = `${target}:${hash(dataHome.toLowerCase())}`
     const adapter = target === 'cli'
-      ? createCliAccessAdapter({ databasePath: join(dataHome, 'data.sqlite3'), authDomainId: domain })
+      ? createCliAccessAdapter({ databasePath: join(dataHome, 'data.sqlite3'), authDomainId: domain, cliVersion: verified.version })
       : createCrewAccessAdapter({ pythonExecutable: join(dirname(verified.path), 'resources/backend-dist/kirocrew-backend/python.exe'),
         helperPath: this.deps.helperPath, dataHome, authDomainId: domain })
     const runtime: ClientSwitchRuntime = {
